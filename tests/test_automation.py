@@ -65,7 +65,7 @@ def test_manual_alert_tiers_start_at_70_and_auto_trade_requires_90():
 
         await hub.set_settings("user-1", {"india_enabled": True, "dailyBudgetInr": 10_000})
         prime_while_on = await hub.publish(
-            subject="user-1", report=_report(90), trusted_feed=True,
+            subject="user-1", report=_report(95), trusted_feed=True,
             scanner_gate_passed=True, news_guard_active=False,
             global_auto_trade_enabled=True, global_kill_switch=False,
             lifecycle_ready=True,

@@ -506,7 +506,7 @@ class NewsEngine:
         if not self.settings.gemini_api_key or target_lang in ("en", "en-US"):
             return text
         try:
-            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
             api_key = self.settings.gemini_api_key
             lang_names = {
                 "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
@@ -834,7 +834,7 @@ class NewsEngine:
     def _llm_generate_impact(self, title: str, description: str, category: str, reasons: list) -> str | None:
         """Generate market impact summary using Gemini LLM."""
         try:
-            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
             api_key = self.settings.gemini_api_key
             prompt = f"""Analyze this financial news for Indian market impact. Provide a concise 3-line response:
 

@@ -1004,7 +1004,7 @@ async def claim_opportunity(
     candidate = next((item for item in active if item["id"] == opportunity_id), None)
     if candidate and (
         not candidate.get("executionEligible")
-        or int(candidate.get("fusionScore", 0)) < 70
+        or int(candidate.get("fusionScore", 0)) < 90
     ):
         raise HTTPException(
             status_code=403,

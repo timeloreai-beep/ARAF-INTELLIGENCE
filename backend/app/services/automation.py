@@ -179,7 +179,7 @@ class OpportunityHub:
         )
         is_auto_eligible = (
             execution_eligible
-            and score >= 90
+            and score >= 95
             and report.get("autoTradeEligible") is True
             and (settings["crypto_enabled"] if market == "CRYPTO" else settings["india_enabled"])
             and global_auto_trade_enabled

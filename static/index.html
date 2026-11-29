@@ -6,6 +6,9 @@
     <meta name="robots" content="noindex,nofollow">
     <meta name="araf-api-base" content="true">
     <title>ARAF INTELLIGENCE</title>
+    <link rel="icon" type="image/png" sizes="192x192" href="https://i.ibb.co/hRnBwJdv/Neon-A-Growth-Icon.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="https://i.ibb.co/hRnBwJdv/Neon-A-Growth-Icon.png">
+    <meta name="theme-color" content="#0d1017">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#00d09c">
@@ -43,19 +46,11 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body class="bg-slate-50 min-h-screen">
-    <div id="splashScreen" class="fixed inset-0 z-[100] bg-slate-950 flex items-center justify-center flex-col gap-4 transition-opacity duration-500">
-        <div class="text-center space-y-3">
-            <div class="w-24 h-24 mx-auto rounded-2xl bg-gradient-to-br from-[#00d09c] to-[#059669] flex items-center justify-center shadow-[0_0_40px_rgba(0,208,156,0.5)] animate-pulse">
-                <i class="fa-solid fa-brain text-4xl text-white"></i>
-            </div>
-            <h1 class="text-3xl font-black text-white heading-font tracking-tight">ARAF INTELLIGENCE</h1>
-            <p class="text-slate-400 text-sm font-mono">Institutional Market Terminal</p>
-            <div class="w-48 h-1.5 mx-auto bg-slate-800 rounded-full overflow-hidden mt-2">
-                <div id="splashProgressBar" class="h-full bg-gradient-to-r from-[#00d09c] to-[#059669] rounded-full transition-all duration-300" style="width: 0%"></div>
-            </div>
-            <p id="splashStatusText" class="text-slate-500 text-xs font-mono">Initializing core systems...</p>
-        </div>
+    <div id="splashScreen" class="fixed inset-0 z-[9999] flex items-center justify-center bg-[#0d1017] text-white overflow-hidden select-none p-0 md:p-6">
+        <img id="splashFounderImg" src="https://i.ibb.co/WvKJbzb0/file-000000004c2082079db37621e6f181e3.png" referrerpolicy="no-referrer" alt="ARAF Founder" class="w-full h-full object-cover object-top md:w-auto md:max-h-[88vh] md:object-contain md:rounded-2xl md:border md:border-[#00d09c]/30 md:shadow-2xl select-none" onerror="this.onerror=null;this.src='data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzIiIGhlaWdodD0iMzIiIHZpZXdCb3g9IjAgMCAzMiAzMiIgZmlsbD0ibm9uZSI+PGNpcmNsZSBjeD0iNTYuMCIgeTE9IjU2LjAiIHgyPSI1Ni4wIiB5PSI1Ni4wIiBmb250LXNpem0+PHRleHQgeD0iMzIiIHk9IzMiIGZvbnQtZmFtaW50PSJtb25vc3RhcnIgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGUgc3R5bGU8LWRleHQ+PGNpcmNsZSBjeD0iNTYuMCIgYTk0LjUgYTE9IjU2LjAiIHgyPSI1Ni4wIiB5PSI1Ni4wIiBmb250LXNpem0+PC9jb3JjZj48L3N2Zz4=';" />
     </div>
+
+    <script>setTimeout(function(){var s=document.getElementById('splashScreen');if(s){s.style.display='none';s.classList.add('hidden');}var r=document.getElementById('appRoot');if(r){r.classList.remove('hidden');r.style.display='';}}, 5000)</script>
 
     <div id="appRoot" class="hidden">
         <header id="topBar" class="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
@@ -321,6 +316,17 @@
                                 <button onclick="loadExecutionLog()" class="text-[9px] text-[#00d09c] font-mono hover:underline font-bold"><i class="fa-solid fa-rotate mr-1"></i> Refresh</button>
                             </div>
                             <div id="autoTradeExecutionLog" class="space-y-1.5 max-h-48 overflow-y-auto scrollbar-hidden"></div>
+                        </div>
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-2 grid grid-cols-5 gap-1 text-center font-mono text-[9px]">
+                            <div><span class="text-slate-500 text-[7.5px] block">Daily Limit</span><b id="atStatLimit" class="text-slate-900">₹10,000</b></div>
+                            <div><span class="text-slate-500 text-[7.5px] block">Used Today</span><b id="atStatUsed" class="text-amber-600">₹0</b></div>
+                            <div><span class="text-slate-500 text-[7.5px] block">Active Pos</span><b id="atStatPos" class="text-[#00d09c]">0</b></div>
+                            <div><span class="text-slate-500 text-[7.5px] block">Trades</span><b id="atStatTrades" class="text-blue-600">0 / 5</b></div>
+                            <div><span class="text-slate-500 text-[7.5px] block">P&L</span><b id="atStatDailyPnl" class="text-[#059669]">₹0 / ₹0 (0%)</b></div>
+                        </div>
+                        <div class="flex space-x-3 mt-2">
+                            <button onclick="fastExitPaperPosition()" class="flex-1 groww-btn-red py-2 rounded-xl text-white shadow-md transition active:scale-95">FAST EXIT</button>
+                            <button onclick="killAllPositions()" class="flex-1 groww-btn-green py-2 rounded-xl text-white shadow-md transition active:scale-95">KILL ALL</button>
                         </div>
                     </div>
                     <div id="subTabContent_ipo" class="space-y-3.5 hidden">

@@ -8,6 +8,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"] = "ok"
     environment: str
     live_trading_enabled: bool
+    binance_ws_connected: bool = False
 
 
 class LoginRequest(BaseModel):

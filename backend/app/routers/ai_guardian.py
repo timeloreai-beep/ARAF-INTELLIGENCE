@@ -76,7 +76,7 @@ CRITICAL RULES:
 
 async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str, max_retries: int = 2) -> str:
     """Call Gemini API with Bengali enforcement via retry."""
-    endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     api_key = settings.gemini_api_key
     headers = {"Content-Type": "application/json"}
     url = f"{endpoint}?key={api_key}"
@@ -160,10 +160,10 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
 
     except Exception as e:
         logger.warning("AI Guardian Gemini request failed: %s", e)
-        # Context-aware error message instead of static fallback
+        # Context-aware error without canned fallback strings
         asset = context.get("asset", "the market")
         regime = context.get("regime", "unknown")
         return JSONResponse(
             status_code=502,
-            content={"success": False, "reply": f"AI Guardian temporarily unable to analyze {asset} (regime: {regime}). Please retry in a moment."},
+            content={"success": False, "reply": f"Unable to fetch live analysis for {asset} at this time. Regime: {regime}."},
         )

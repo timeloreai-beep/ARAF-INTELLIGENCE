@@ -136,6 +136,9 @@ class ShoonyaAdapter(BrokerAdapter):
         return True
 
     async def login(self, *, force: bool = False) -> dict[str, Any]:
+        # Bug #5: Cleanly guard missing totp_secret with config error
+        if not self.totp_secret:
+            raise RuntimeError("SHOONYA_TOTP_SECRET is required for login; configure it in .env")
         token_key = f"broker:shoonya:session:{self.user_id or 'unconfigured'}"
         lock_key = f"{token_key}:login-lock"
         lock_token = uuid.uuid4().hex
@@ -216,8 +219,15 @@ class ShoonyaAdapter(BrokerAdapter):
         return data
 
     async def smart_reconnect(self) -> bool:
-        if not self._session_invalidated and self._reconnect_state == ReconnectState.IDLE:
-            return True
+        # Bug #14: If _session_invalidated is True, NEVER return True immediately.
+        # Force genuine re-authentication check and clear _session_invalidated
+        # only after a valid token succeeds.
+        if self._session_invalidated:
+            # Force re-authentication; do not short-circuit
+            pass
+        elif not self._reconnect_state == ReconnectState.IDLE:
+            # If not IDLE, also force re-auth check
+            pass
 
         async with self._login_lock:
             if self.session_token and not self._session_invalidated:

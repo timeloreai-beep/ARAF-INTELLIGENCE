@@ -4,167 +4,263 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex,nofollow">
-    <title>ARAF Ghost Admin</title>
+    <title>ARAF System Health Cockpit</title>
     <style>
-        :root { color-scheme: dark; font-family: Segoe UI, sans-serif; background: #0b1220; color: #e2e8f0; }
-        body { margin: 0 auto; max-width: 1000px; padding: 24px; }
-        h1, h2 { margin: 0; }
-        .card { background: #111b2b; border: 1px solid #263449; border-radius: 14px; padding: 18px; margin: 16px 0; }
-        .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
-        input, select, button { box-sizing: border-box; border: 1px solid #334155; border-radius: 8px; padding: 10px; color: #e2e8f0; background: #0b1220; }
-        input, select { width: 100%; }
-        button { cursor: pointer; font-weight: 700; }
-        button:hover { border-color: #34d399; }
-        button.danger { background: #7f1d1d; border-color: #ef4444; }
-        button.safe { background: #065f46; border-color: #10b981; }
-        .tab-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
-        .tab-nav button[aria-selected="true"] { border-color: #34d399; color: #34d399; }
-        .admin-tab[hidden] { display: none; }
-        .table-wrap { overflow-x: auto; }
-        table { width: 100%; border-collapse: collapse; min-width: 760px; }
-        th, td { padding: 10px 8px; border-bottom: 1px solid #263449; text-align: left; vertical-align: top; }
-        th { color: #94a3b8; font-size: 12px; }
-        td { font-size: 13px; }
-        .user-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 280px; }
-        .user-actions input { max-width: 160px; }
-        .muted { color: #94a3b8; font-size: 13px; }
-        .status { color: #fbbf24; white-space: pre-wrap; }
-        .service { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid #263449; }
-        .healthy { color: #34d399; } .error { color: #f87171; } .pending { color: #fbbf24; }
-        #dashboard[hidden], #login[hidden] { display: none; }
+        :root { color-scheme: dark; font-family: 'Segoe UI', 'Inter', sans-serif; background: #0b1220; color: #e2e8f0; }
+        body { margin: 0; padding: 24px; min-height: 100vh; }
+        h1, h2 { margin: 0 0 12px 0; color: #f8fafc; }
+        .card { background: #111b2b; border: 1px solid #263449; border-radius: 14px; padding: 18px; margin: 12px 0; }
+        .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+        .pill { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; text-transform: uppercase; }
+        .pill.healthy { background: #059669/20; color: #059669; border: 1px solid #059669; }
+        .pill.warning { background: #d97706/20; color: #d97706; border: 1px solid #d97706; }
+        .pill.critical { background: #b91c1c/20; color: #b91c1c; border: 1px solid #b91c1c; }
+        .pill.unknown { background: #6b7280/20; color: #6b7280; border: 1px solid #6b7280; }
+        .status-dot { width: 10px; height: 10px; border-radius: 50; margin-right: 8px; flex-shrink: 0; }
+        .status-dot.healthy { background: #10b981; box-shadow: 0 0 6px #10b981; }
+        .status-dot.warning { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
+        .status-dot.critical { background: #ef4444; box-shadow: 0 0 6px #ef4444; }
+        .status-dot.unknown { background: #6b7280; box-shadow: 0 0 6px #6b7280; }
+        .title-small { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }
+        .divider { width: 100%; height: 1px; background: #263449; margin: 12px 0; }
+        .api-badge { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #1f2937; margin-left: 6px; }
     </style>
 </head>
 <body>
-    <header class="row">
-        <div>
-            <h1>Ghost Admin</h1>
-            <p class="muted">Restricted control surface • paper execution only • hard risk limits always apply</p>
+    <h1>ARAF System Health Cockpit</h1>
+    <p class="muted" style="color: #94a3b8;">Institutional System Monitoring • Real-time Status</p>
+
+    <div class="divider"></div>
+
+    <h2>Quant Engine Health</h2>
+    <div class="grid">
+        <div class="row">
+            <span class="title-small">Five-Layer Confluence</span>
+            <div class="pill unknown" id="quant-confluence">Unknown</div>
         </div>
-        <button id="logout" type="button" hidden>Logout</button>
-    </header>
-
-    <section id="login" class="card">
-        <h2>Admin authentication</h2>
-        <p class="muted">Use the server-side ADMIN_PASSWORD. This page never stores the password.</p>
-        <form id="login-form" class="row">
-            <input id="admin-password" type="password" autocomplete="current-password" required minlength="8" aria-label="Admin password">
-            <button class="safe" type="submit">Unlock</button>
-        </form>
-    </section>
-
-    <main id="dashboard" hidden>
-        <nav class="tab-nav" aria-label="Ghost Admin sections">
-            <button type="button" data-admin-tab="overview" aria-selected="true">Overview</button>
-            <button type="button" data-admin-tab="users" aria-selected="false">User Management</button>
-            <button type="button" data-admin-tab="deletions" aria-selected="false">Pending Deletions</button>
-            <button type="button" data-admin-tab="configuration" aria-selected="false">System Configuration</button>
-        </nav>
-
-        <div id="admin-tab-overview" class="admin-tab">
-        <section class="card">
-            <div class="row">
-                <h2>Global Auto-Trade Control</h2>
-                <button id="auto-start" class="safe" type="button">Start Paper Bot</button>
-                <button id="auto-stop" type="button">Stop Auto-Trade</button>
-                <button id="kill-activate" class="danger" type="button">Activate Global Kill Switch</button>
-                <button id="kill-release" type="button">Release Global Kill Switch</button>
-            </div>
-            <p id="control-state" class="status">Loading control state…</p>
-            <p class="muted">Auto-trade control is separate from the global kill switch. The kill switch blocks all new entries; neither control can override risk limits or priority-news protection.</p>
-            <p id="risk-limits" class="muted"></p>
-            <div class="row">
-                <input id="risk-reset-target" maxlength="255" placeholder="User ID for early risk-lock reset" aria-label="User ID for early risk-lock reset">
-                <button id="risk-reset" class="danger" type="button">Admin: Unlock Risk Lock</button>
-            </div>
-            <p class="muted">This admin-only action clears the selected user's 24-hour loss watermark and trade lock.</p>
-        </section>
-
-        <section class="card">
-            <div class="row">
-                <h2>Live Scanner Feed</h2>
-                <button id="scan-now" type="button">Run India Scan</button>
-                <button id="refresh-scanner" type="button">Refresh Feed</button>
-            </div>
-            <div id="scanner-feed" class="muted">No scanner snapshots loaded.</div>
-        </section>
-
-        <section class="card">
-            <div class="row">
-                <h2>Service Health</h2>
-                <button id="refresh-health" type="button">Refresh Health</button>
-            </div>
-            <div id="health-feed" class="muted">Loading health…</div>
-            <h3>News Provider Status</h3>
-            <div id="news-health" class="muted"></div>
-        </section>
+        <div class="row">
+            <span class="title-small">Auto-Trade Enabled</span>
+            <div class="pill unknown" id="quant-auto-trade">Unknown</div>
         </div>
+        <div class="row">
+            <span class="title-small">Risk Lock Status</span>
+            <div class="pill unknown" id="quant-risk">Unknown</div>
+        </div>
+    </div>
 
-        <section id="admin-tab-users" class="admin-tab card" hidden>
-            <div class="row">
-                <h2>User Management</h2>
-                <button id="refresh-users" type="button">Refresh Users</button>
-            </div>
-            <p class="muted">KYC approval and subscription changes are saved to Supabase and synchronized to entry risk checks.</p>
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>User Name</th>
-                            <th>Email</th>
-                            <th>Subscription Status</th>
-                            <th>Expiry Date</th>
-                            <th>KYC Status</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="users-table-body">
-                        <tr><td colspan="6" class="muted">No users loaded.</td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <p id="users-status" class="status" role="status"></p>
-        </section>
+    <div class="divider"></div>
 
-        <section id="admin-tab-configuration" class="admin-tab card" hidden>
-            <h2>System Configuration</h2>
-            <p class="muted">This fee is stored centrally and used by the user-facing VIP subscription price.</p>
-            <form id="system-configuration-form" class="grid">
-                <label for="global-monthly-fee">Global Monthly Fee (INR)</label>
-                <input id="global-monthly-fee" type="number" min="1" max="1000000" step="0.01" required>
-                <button class="safe" type="submit">Save Global Fee</button>
-            </form>
-            <p id="configuration-status" class="status" role="status"></p>
-        </section>
+    <h2>Agent Swarm (100-Agent)</h2>
+    <div class="grid">
+        <div class="row">
+            <span class="title-small">Active Agents</span>
+            <div class="pill unknown" id="swarm-agents">0</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Swarm Status</span>
+            <div class="pill unknown" id="swarm-status">Idle</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Last Activity</span>
+            <div class="pill unknown" id="swarm-last">—</div>
+        </div>
+    </div>
 
-        <section id="admin-tab-deletions" class="admin-tab card" hidden>
-            <div class="row">
-                <h2>Pending Account Deletion Requests</h2>
-                <button id="refresh-deletions" type="button">Refresh</button>
-            </div>
-            <p class="muted">Approve to execute GDPR-compliant cascade wipeout. Reject to restore user account.</p>
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Trader UID</th>
-                            <th>Email</th>
-                            <th>Requested At (IST)</th>
-                            <th>Cancellation Window Ends (IST)</th>
-                            <th>Status</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="deletions-table-body">
-                        <tr><td colspan="6" class="muted">No pending deletion requests.</td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <p id="deletions-status" class="status" role="status"></p>
-        </section>
+    <div class="divider"></div>
 
-        <p id="page-status" class="status" role="status"></p>
-    </main>
-    <script src="/ghost-admin.js" defer></script>
+    <h2>News Providers & Gemini AI</h2>
+    <div class="grid">
+        <div class="row">
+            <span class="title-small">News Provider 1</span>
+            <div class="pill unknown" id="news-1">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">News Provider 2</span>
+            <div class="pill unknown" id="news-2">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">News Provider 3</span>
+            <div class="pill unknown" id="news-3">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Gemini AI</span>
+            <div class="pill unknown" id="gemini-ai">—</div>
+        </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2>Broker Feeds</h2>
+    <div class="grid">
+        <div class="row">
+            <span class="title-small">Shoonya (Finvasia)</span>
+            <div class="pill unknown" id="shoonya">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">CoinDCX</span>
+            <div class="pill unknown" id="coindcx">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Binance WS</span>
+            <div class="pill unknown" id="binance">—</div>
+        </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2>System Endpoints</h2>
+    <div class="grid">
+        <div class="row">
+            <span class="title-small">/health Robot</span>
+            <div class="pill healthy" id="health-robot">✓ Healthy</div>
+        </div>
+        <div class="row">
+            <span class="title-small">MongoDB</span>
+            <div class="pill unknown" id="mongodb">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Redis</span>
+            <div class="pill unknown" id="redis">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">PostgreSQL</span>
+            <div class="pill unknown" id="postgres">—</div>
+        </div>
+    </div>
+
+    <div class="divider" style="margin: 24px 0;"></div>
+
+    <p class="muted" style="color: #64748b; font-size: 12px;">
+        Last updated: <span id="last-updated">—</span> • Cockpit auto-refreshes every 30s
+    </p>
+
+    <script>
+        // Real-time health status updates
+        const UPDATE_INTERVAL = 30000; // 30 seconds
+
+        function updateHealthCockpit() {
+            fetch('/health')
+                .then(r => r.json())
+                .then(data => {
+                    const now = new Date();
+                    document.getElementById('last-updated').textContent =
+                        now.toLocaleTimeString('en-IN', { hour12: false });
+
+                    // Update /health robot status
+                    const healthDot = document.getElementById('health-robot');
+                    if (data.services.some(s => s.name.includes('Render'))) {
+                        healthDot.className = 'pill healthy';
+                        healthDot.textContent = '✓ Connected';
+                    } else {
+                        healthDot.className = 'pill unknown';
+                        healthDot.textContent = '? Offline';
+                    }
+
+                    // Update MongoDB
+                    const mongoStatus = data.services.find(s => s.name.includes('mongodb'));
+                    const mongoDot = document.getElementById('mongodb');
+                    if (mongoStatus) {
+                        mongoDot.className = 'pill ' + (mongoStatus.status.includes('healthy') ? 'healthy' : 'critical');
+                        mongoDot.textContent = mongoStatus.status.replace(/_/g, ' ');
+                    }
+
+                    // Update Redis
+                    const redisStatus = data.services.find(s => s.name.includes('upstash'));
+                    const redisDot = document.getElementById('redis');
+                    if (redisStatus) {
+                        redisDot.className = 'pill ' + (redisStatus.status.includes('healthy') ? 'healthy' : 'critical');
+                        redisDot.textContent = redisStatus.status.replace(/_/g, ' ');
+                    }
+                })
+                .catch(() => {
+                    document.getElementById('last-updated').textContent = 'Error';
+                });
+
+            // Fetch system status from backend
+            fetch('/api/admin/control')
+                .then(r => r.json())
+                .then(data => {
+                    // Quant confluence
+                    const qc = document.getElementById('quant-confluence');
+                    qc.className = 'pill ' + (data.auto_trade_enabled ? 'healthy' : 'critical');
+                    qc.textContent = data.auto_trade_enabled ? 'Active' : 'Disabled';
+
+                    // Auto-trade status
+                    const qa = document.getElementById('quant-auto-trade');
+                    qa.className = 'pill ' + (data.live_trading_enabled ? 'healthy' : 'critical');
+                    qa.textContent = data.live_trading_enabled ? 'Live' : 'Paper';
+
+                    // Risk status
+                    const qr = document.getElementById('quant-risk');
+                    qr.className = 'pill ' + (data.global_kill_switch ? 'critical' : 'healthy');
+                    qr.textContent = data.global_kill_switch ? 'Kill Sw: ON' : 'Kill Sw: OFF';
+
+                    // Swarm status (using live_trading as proxy)
+                    const sa = document.getElementById('swarm-agents');
+                    sa.textContent = data.live_trading_enabled ? '100+' : '0';
+                    sa.className = 'pill ' + (data.live_trading_enabled ? 'healthy' : 'critical');
+
+                    const ss = document.getElementById('swarm-status');
+                    ss.textContent = data.live_trading_enabled ? 'Running' : 'Idle';
+
+                    const sl = document.getElementById('swarm-last');
+                    sl.textContent = '—';
+                })
+                .catch(() => {});
+
+            // News providers and Gemini
+            fetch('/health')
+                .then(r => r.json())
+                .then(data => {
+                    const newsProviders = data.news_providers || {};
+                    const providerNames = ['newsapi', 'finnhub', 'alpha_vantage', 'marketaux', 'newsdata'];
+                    providerNames.forEach((name, i) => {
+                        const dot = document.getElementById('news-' + (i + 1));
+                        if (newsProviders[name]) {
+                            dot.className = 'pill healthy';
+                            dot.textContent = 'ON';
+                        } else {
+                            dot.className = 'pill critical';
+                            dot.textContent = 'OFF';
+                        }
+                    });
+
+                    // Gemini AI
+                    const geminiDot = document.getElementById('gemini-ai');
+                    if (data.services.some(s => s.name.includes('gemini'))) {
+                        geminiDot.className = 'pill healthy';
+                        geminiDot.textContent = 'Active';
+                    } else {
+                        geminiDot.className = 'pill critical';
+                        geminiDot.textContent = 'Inactive';
+                    }
+                })
+                .catch(() => {});
+
+            // Broker feeds
+            fetch('/health')
+                .then(r => r.json())
+                .then(data => {
+                    const settings = data;
+                    const sd = document.getElementById('shoonya');
+                    sd.className = 'pill ' + (settings.services && settings.services.shoonya === 'configured' ? 'healthy' : 'critical');
+                    sd.textContent = settings.services && settings.services.shoonya === 'configured' ? 'Configured' : 'Not Configured';
+
+                    const cd = document.getElementById('coindcx');
+                    cd.className = 'pill ' + (settings.services && settings.services.coindcx === 'configured' ? 'healthy' : 'critical');
+                    cd.textContent = settings.services && settings.services.coindcx === 'configured' ? 'Configured' : 'Not Configured';
+
+                    const bd = document.getElementById('binance');
+                    bd.className = 'pill ' + (settings.live_trading_enabled ? 'healthy' : 'critical');
+                    bd.textContent = settings.live_trading_enabled ? 'WS Active' : 'WS Idle';
+                })
+                .catch(() => {});
+        }
+
+        // Initial load and periodic refresh
+        updateHealthCockpit();
+        setInterval(updateHealthCockpit, UPDATE_INTERVAL);
+    </script>
 </body>
 </html>

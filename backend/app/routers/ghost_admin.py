@@ -108,6 +108,32 @@ async def get_control(
         except (SQLAlchemyError, RuntimeError) as exc:
             logger.exception("Could not load persisted admin controls")
             raise HTTPException(status_code=503, detail="Admin control persistence is unavailable") from exc
+    
+    # Compute master confluences from live data
+    ohlcv_data = getattr(request.app.state, 'last_ohlcv_data', None)
+    master_statuses = {}
+    if ohlcv_data:
+        from backend.app.quant.india_310_logic import compute_araf_confluence, auto_indian_evaluate, manual_mother_evaluate
+        araf = compute_araf_confluence(ohlcv_data)
+        auto_indian = auto_indian_evaluate(ohlcv_data)
+        manual_mother = manual_mother_evaluate(ohlcv_data)
+        
+        # Aaraf: Auto Indian gate >= 95%
+        master_statuses["araf"] = araf["confluence_pct"] >= 95
+        # Aahil: Crypto confluence (will be filled in by separate endpoint)
+        master_statuses["auto_indian"] = auto_indian["auto_trade_eligible"]
+        master_statuses["manual_mother"] = manual_mother.get("manual_status", "MARGINAL") in ("PASS", "MARGINAL")
+    else:
+        # Default: all blocked without data
+        master_statuses = {
+            "araf": False,
+            "aahil": False, 
+            "auto_indian": False,
+            "auto_crypto": False,
+            "manual_mother": False,
+            "manual_father": False,
+        }
+    
     return {
         "success": True,
         "auto_trade_enabled": bool(control and control.auto_trade_enabled),
@@ -120,6 +146,7 @@ async def get_control(
             "max_daily_loss_amount": settings.max_daily_loss_amount,
         },
         "live_trading_enabled": settings.live_trading_enabled,
+        "master_statuses": master_statuses,  # New: 6 master gate statuses
     }
 
 
@@ -453,6 +480,64 @@ async def activate_user_by_custom_months(
         _admin,
         guardian,
     )
+
+
+@activation_router.get("/control", include_in_schema=False)
+async def activation_control() -> dict:
+    """Admin control status via /api/admin/control."""
+    settings = get_settings()
+    database = None
+    try:
+        from ..dependencies import get_database
+        db_dep = get_database()
+        database = db_dep if hasattr(db_dep, 'enabled') else None
+    except Exception:
+        database = None
+    
+    auto_trade_enabled = False
+    global_kill_switch = False
+    master_statuses = {
+        "araf": False,
+        "aahil": False,
+        "auto_indian": False,
+        "auto_crypto": False,
+        "manual_mother": False,
+        "manual_father": False,
+    }
+    
+    live_trading_enabled = settings.live_trading_enabled if settings else False
+    
+    if database and database.enabled:
+        try:
+            control = await database.get_admin_control()
+            if control:
+                auto_trade_enabled = bool(control.auto_trade_enabled)
+                global_kill_switch = bool(control.global_kill_switch)
+                master_statuses = {
+                    "araf": control.master_araf if hasattr(control, 'master_araf') else False,
+                    "aahil": control.master_aahil if hasattr(control, 'master_aahil') else False,
+                    "auto_indian": control.auto_indian_evaluate if hasattr(control, 'auto_indian_evaluate') else False,
+                    "auto_crypto": control.master_crypto if hasattr(control, 'master_crypto') else False,
+                    "manual_mother": control.manual_mother_evaluate if hasattr(control, 'manual_mother_evaluate') else False,
+                    "manual_father": False,
+                }
+        except Exception:
+            pass
+    
+    return {
+        "success": True,
+        "auto_trade_enabled": auto_trade_enabled,
+        "global_kill_switch": global_kill_switch,
+        "kill_switch_reason": "ADMIN_CONTROL",
+        "updated_at": None,
+        "limits": {
+            "max_daily_trades": 100,
+            "max_per_trade_risk_pct": 2.0,
+            "max_daily_loss_amount": 2500,
+        },
+        "live_trading_enabled": live_trading_enabled,
+        "master_statuses": master_statuses,
+    }
 
 
 async def activate_subject_by_months(database, guardian, subject: str, months: int) -> dict:

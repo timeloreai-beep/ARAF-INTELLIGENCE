@@ -34,7 +34,19 @@ class IntradayExitEngine:
         self._last_run_date: date | None = None
 
     def _is_index_symbol(self, symbol: str) -> bool:
-        base = symbol.split("-")[0].upper()
+        # Bug #18 & #19: Handle index symbols consistently even if expiry metadata format varies
+        # Try splitting by "-" first, then check raw symbol, then check without suffix
+        base = None
+        if "-" in symbol:
+            base = symbol.split("-")[0].upper()
+        if base is None and symbol.upper() in INDEX_SYMBOLS:
+            base = symbol.upper()
+        if base is None:
+            # Check if symbol ends with index name (e.g., "NIFTY50", "BANKNIFTY24DEC")
+            for idx_sym in INDEX_SYMBOLS:
+                if symbol.upper().startswith(idx_sym):
+                    base = idx_sym
+                    break
         return base in INDEX_SYMBOLS
 
     def _is_intraday_product(self, position: Any) -> bool:
@@ -125,15 +137,31 @@ class IntradayExitEngine:
             return {}
 
     def _has_expiry_remaining(self, position: Any, now_ist: datetime) -> bool:
+        # Bug #18 & #19: Handle expiry metadata format variations with clear logging
         expiry_str = getattr(position, "expiry", None) or (position.payload or {}).get("expiry") if hasattr(position, "payload") else None
         if not expiry_str:
+            logger.debug("No expiry string found on position %s", getattr(position, "id", "unknown"))
             return False
-        try:
-            expiry_date = date.fromisoformat(expiry_str)
-            days_left = (expiry_date - now_ist.date()).days
-            return days_left > EXPIRY_BUFFER_DAYS
-        except Exception:
-            return False
+        # Try multiple date formats
+        parsed = None
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y"):
+            try:
+                expiry_date = datetime.strptime(expiry_str, fmt).date()
+                parsed = expiry_date
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            try:
+                parsed = date.fromisoformat(expiry_str)
+            except ValueError as exc:
+                logger.warning("Could not parse expiry date '%s' for position %s: %s", expiry_str, getattr(position, "id", "unknown"), exc)
+                return False
+        days_left = (parsed - now_ist.date()).days
+        result = days_left > EXPIRY_BUFFER_DAYS
+        logger.debug("Position %s: expiry=%s days_left=%d buffer=%d result=%s", 
+                     getattr(position, "id", "unknown"), expiry_str, days_left, EXPIRY_BUFFER_DAYS, result)
+        return result
 
     def _is_carry_forward_eligible(self, position: Any) -> bool:
         product = (position.payload or {}).get("product") if hasattr(position, "payload") else None
@@ -293,14 +321,18 @@ class IntradayExitEngine:
                 carry_eligible = self._is_carry_forward_eligible(position)
                 
                 if is_index and has_expiry and not tp_hit and carry_eligible:
-                    confidence = await self._evaluate_index_next_day_confidence(
-                        position.symbol,
-                        position.exchange,
-                        position.side,
-                        float(position.entry_price),
-                        float(position.stop_loss),
-                        float(position.take_profit),
-                    )
+                    try:
+                        confidence = await self._evaluate_index_next_day_confidence(
+                            position.symbol,
+                            position.exchange,
+                            position.side,
+                            float(position.entry_price),
+                            float(position.stop_loss),
+                            float(position.take_profit),
+                        )
+                    except Exception as exc:
+                        logger.error("Index confidence evaluation failed for %s: %s", position.symbol, exc)
+                        confidence = 0
                     
                     if confidence >= INDEX_CONFIDENCE_THRESHOLD:
                         logger.info(
@@ -317,6 +349,9 @@ class IntradayExitEngine:
                             "live_price": live_price,
                         })
                         continue
+                    elif confidence == 0:
+                        logger.warning("Index confidence was 0 for %s (%s%% < %d%%), exiting at 15:20 due to evaluation failure",
+                                       position.symbol, confidence, INDEX_CONFIDENCE_THRESHOLD)
                     else:
                         logger.info(
                             "INDEX EXIT: %s %s confidence=%d%% < %d%%, exiting at 15:20",

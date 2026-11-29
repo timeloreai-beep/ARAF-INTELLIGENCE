@@ -281,7 +281,7 @@ async def _place_order_unlocked(
                 not opportunity
                 or not opportunity.get("autoTradeEligible")
                 or not opportunity.get("executionEligible")
-                or int(opportunity.get("fusionScore", 0)) < 90
+                or int(opportunity.get("fusionScore", 0)) < 95
             ):
                 raise HTTPException(
                     status_code=403,
@@ -293,7 +293,7 @@ async def _place_order_unlocked(
                 not opportunity
                 or not opportunity.get("serverGatesPassed")
                 or not opportunity.get("executionEligible")
-                or int(opportunity.get("fusionScore", 0)) < 70
+                or int(opportunity.get("fusionScore", 0)) < 90
             ):
                 raise HTTPException(
                     status_code=403,

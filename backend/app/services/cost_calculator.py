@@ -57,7 +57,7 @@ class CostCalculator:
     COINDCX_GST_PCT = 18.0
 
     MIN_NET_RR_THRESHOLD = 1.5
-    MAX_SPREAD_PCT_VETO = 0.5
+    MAX_SPREAD_PCT_VETO = 1.5
     MIN_LIQUIDITY_SCORE = 30.0
     FAKE_BREAKOUT_WICK_RATIO = 0.6
     FAKE_BREAKOUT_VOLUME_RATIO = 0.5
@@ -163,12 +163,12 @@ class CostCalculator:
 
         turnover = entry_price * quantity
         trading_fee = turnover * cls.COINDCX_TRADING_FEE_PCT / 100 * 2 * fx_to_inr
-        tds = turnover * cls.COINDCX_TDS_PCT / 100 * fx_to_inr
+        # Bug #15: TDS (1% Indian VDA) applies ONLY on Spot VDA transfers/sells,
+        # NOT on Futures leverage trades. Remove TDS from futures cost math.
         gst = trading_fee * cls.COINDCX_GST_PCT / 100
-
         slippage_buffer = turnover * cls.SLIPPAGE_BPS_CRYPTO / 10000 * 2 * fx_to_inr
 
-        total_costs = trading_fee + tds + gst + slippage_buffer
+        total_costs = trading_fee + gst + slippage_buffer
         net_reward = gross_reward - total_costs
         net_risk = gross_risk + total_costs
 
@@ -190,7 +190,7 @@ class CostCalculator:
             exchange_txn=0.0,
             gst=gst,
             stamp_duty=0.0,
-            tds=tds,
+            tds=0.0,  # TDS does not apply to futures leverage trades
             slippage_buffer=slippage_buffer,
             total_costs=total_costs,
             net_reward=net_reward,

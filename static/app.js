@@ -578,30 +578,13 @@ async function testFastApiQuote(broker) {
             throw new Error(`FastAPI session verification failed (${sessionResponse.status}).`);
         }
 
-        let endpoint;
-        let body;
-        if (broker === "SHOONYA") {
-            const symbol = document.getElementById("apiShoonyaToken")?.value.trim();
-            const exchange = document.getElementById("apiShoonyaExchange")?.value;
-            if (!symbol) throw new Error("Enter the Shoonya instrument token.");
-            endpoint = "/brokers/test/shoonya/quote";
-            body = { symbol, exchange };
-        } else if (broker === "COINDCX") {
-            const symbol = document.getElementById("apiCoinDcxPair")?.value.trim();
-            if (!symbol) throw new Error("Enter a CoinDCX futures pair, such as BTCUSDT.");
-            endpoint = "/brokers/test/coindcx/quote";
-            body = { symbol };
-        } else {
-            throw new Error("Unknown broker quote test.");
-        }
-
-        const response = await fetch(`${FASTAPI_BASE_URL}${endpoint}`, {
+        const response = await fetch(`${FASTAPI_BASE_URL}/feeds/latest`, {
             method: "POST",
             headers: {
                 "Authorization": `Bearer ${token}`,
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify(body),
+            body: JSON.stringify({}),
             cache: "no-store"
         });
         const data = await response.json().catch(() => ({}));
@@ -2951,6 +2934,49 @@ async function syncCoinDcxOrBinanceFeed() {
     }
     // CoinDCX not linked - prices come from backend Price WS (Binance Spot WS)
     // Only Binance depth WS is maintained separately
+    // Fallback: fetch crypto tickers from /feeds/latest
+    try {
+        const fbRes = await fetch(`${FASTAPI_BASE_URL}/feeds/latest`, { cache: "no-store" });
+        const fbData = await fbRes.json().catch(() => ({}));
+        if (fbData.success && fbData.prices) {
+            const prices = fbData.prices;
+            if (prices?.btcusdt) {
+                const btcEl = document.getElementById("tickerBtc");
+                if (btcEl) {
+                    btcEl.textContent = "BTC: " + prices.btcusdt.last.toLocaleString("en-US", { style: "currency", currency: "USD" });
+                    ingestNormalizedTick({
+                        assetId: "btcusdt", source: "FEEDS_LATEST", exchange: "BINANCE_SPOT", marketType: "CRYPTO_FUTURES", segment: "CRYPTO_FUTURES",
+                        symbol: "BTCUSDT", last: prices.btcusdt.last, high: prices.btcusdt.high, low: prices.btcusdt.low,
+                        change: prices.btcusdt.change || "0%", eventTime: prices.btcusdt.event_time || Date.now(), quality: "DELAYED"
+                    });
+                }
+            }
+            if (prices?.ethusdt) {
+                const ethEl = document.getElementById("tickerEth");
+                if (ethEl) {
+                    ethEl.textContent = "ETH: " + prices.ethusdt.last.toLocaleString("en-US", { style: "currency", currency: "USD" });
+                    ingestNormalizedTick({
+                        assetId: "ethusdt", source: "FEEDS_LATEST", exchange: "BINANCE_SPOT", marketType: "CRYPTO_FUTURES", segment: "CRYPTO_FUTURES",
+                        symbol: "ETHUSDT", last: prices.ethusdt.last, high: prices.ethusdt.high, low: prices.ethusdt.low,
+                        change: prices.ethusdt.change || "0%", eventTime: prices.ethusdt.event_time || Date.now(), quality: "DELAYED"
+                    });
+                }
+            }
+            if (prices?.goldmcx) {
+                const goldEl = document.getElementById("tickerGold");
+                if (goldEl) {
+                    goldEl.textContent = "PAXG: " + prices.goldmcx.last.toLocaleString("en-US", { style: "currency", currency: "USD" });
+                    ingestNormalizedTick({
+                        assetId: "goldmcx", source: "FEEDS_LATEST", exchange: "BINANCE_SPOT", marketType: "CRYPTO_FUTURES", segment: "CRYPTO_FUTURES",
+                        symbol: "PAXGUSDT", last: prices.goldmcx.last, high: prices.goldmcx.high, low: prices.goldmcx.low,
+                        change: prices.goldmcx.change || "0%", eventTime: prices.goldmcx.event_time || Date.now(), quality: "DELAYED"
+                    });
+                }
+            }
+        }
+    } catch (e) {
+        console.warn("Feed latest crypto ticker fallback failed:", e);
+    }
     updateAutoTradeRouteBadge();
 }
 
@@ -2991,6 +3017,38 @@ async function fetchMasterOrPublicIndianFeed() {
             updateAutoTradeRouteBadge();
             return;
         }
+    }
+
+    // Fallback: fetch Indian market ticker data from /feeds/latest
+    try {
+        const fbRes = await fetch(`${FASTAPI_BASE_URL}/feeds/latest`, { cache: "no-store" });
+        const fbData = await fbRes.json().catch(() => ({}));
+        if (fbData.success && fbData.prices) {
+            const prices = fbData.prices;
+            if (prices?.nifty50) {
+                liveIndiaVix = prices.nifty50.last;
+                liveVixMeta = { value: prices.nifty50.last, source: "FEEDS_LATEST", updatedAt: Date.now(), quality: "DELAYED" };
+                const vixEl = document.getElementById("tickerVix");
+                if (vixEl) vixEl.textContent = `${liveIndiaVix.toFixed(2)} (FL)`;
+            }
+            const tmap = {
+                nifty50: "tickerNifty", banknifty: "tickerBankNifty", sensex: "tickerSensex"
+            };
+            Object.entries(tmap).forEach(([key, elId]) => {
+                const valEl = document.getElementById(elId);
+                if (valEl && prices[key]) {
+                    const priceStr = `₹${prices[key].last.toFixed(2)}`;
+                    valEl.textContent = priceStr;
+                    ingestNormalizedTick({
+                        assetId: key, source: "FEEDS_LATEST", exchange: "NSE", marketType: "INDEX_EQ", segment: "INDEX_EQ",
+                        symbol: key, last: prices[key].last, high: prices[key].high, low: prices[key].low,
+                        change: prices[key].change || "0%", eventTime: prices[key].event_time || Date.now(), quality: "DELAYED"
+                    });
+                }
+            });
+        }
+    } catch (e) {
+        console.warn("Feed latest ticker fallback failed:", e);
     }
 
     // Shoonya NOT connected -> fetch Indian market data from Yahoo Finance
@@ -4015,7 +4073,10 @@ function triggerOpportunityAlert(data) {
         oppPopupCountdownSec = Math.max(0, Math.ceil(remainingMs / 1000));
         if (timerBadge) timerBadge.textContent = `⏱ ${oppPopupCountdownSec}s`;
         if (oppPopupCountdownSec <= 0) {
-            advanceOpportunityQueue();
+            if (oppPopupIntervalId) clearInterval(oppPopupIntervalId);
+            oppPopupIntervalId = null;
+            dismissOpportunityPopup();
+            showNextOpportunityFromQueue();
         }
     }, 1000);
 
@@ -5614,6 +5675,30 @@ async function panicExitAllPositions() {
     }
 }
 
+async function killAllPositions() {
+    if (!confirm(`KILL ALL / PANIC EXIT\n\nAttempt fast exit for all open positions?`)) return;
+    const positions = [];
+    const seen = new Set();
+    Object.values(SESSION_VAULT.fastPositionsMap).forEach(position => {
+        if (position && Number(position.qty) !== 0 && !seen.has(position.id)) {
+            seen.add(position.id);
+            positions.push(position);
+        }
+    });
+    const paperPositions = SESSION_VAULT.paperAutomationPositions.filter(position => position.status === "OPEN");
+    if (!positions.length && !paperPositions.length) {
+        alert("No open positions were found.");
+        return;
+    }
+    if (!confirm(`KILL ALL / PANIC EXIT\n\n${positions.length} fast positions + ${paperPositions.length} paper positions will be closed.`)) return;
+    for (const position of positions) {
+        await exitOpenPosition(position.id, true);
+    }
+    for (const position of paperPositions) {
+        await fastExitPaperPosition(position.id, true);
+    }
+}
+
 async function exitOpenPosition(posId, skipConfirmation = false) {
     if (isOrderDispatching) return;
     const pos = SESSION_VAULT.fastPositionsMap[posId];
@@ -6712,7 +6797,6 @@ function exportGovernanceAuditTrail() {
 }
 
 function switchTab(name) {
-    // Update browser history for SPA navigation
     window.history.pushState({ tab: name }, `ARAF - ${name}`, `?tab=${name}`);
     if (
         SESSION_VAULT.activeUser
@@ -6724,58 +6808,85 @@ function switchTab(name) {
         showSubscriptionPaywall();
         return;
     }
-    const tabMap = {
-        Home: "tabContentHome",
-        Chart: "tabContentChart",
-        Trade: "tabContentTrade",
-        NewsAi: "tabContentNewsAi",
-        ShoonyaPos: "tabContentPosition",
-        Holdings: "tabContentHoldings",
-        Ipo: "tabContentIpo",
-        Settings: "tabContentSettings"
+    const tabContentMap = {
+        dashboard: "tabContentDashboard",
+        scanner: "tabContentScanner",
+        autotrade: "tabContentAutoTrade",
+        news: "tabContentNewsAi",
+        positions: "tabContentPositions",
+        settings: "tabContentSettings"
     };
 
-    Object.entries(tabMap).forEach(([key, contentId]) => {
+    const allTabContents = [
+        "tabContentDashboard",
+        "tabContentScanner",
+        "tabContentAutoTrade",
+        "tabContentNewsAi",
+        "tabContentPositions",
+        "tabContentSettings"
+    ];
+
+    allTabContents.forEach((contentId) => {
         const tabEl = document.getElementById(contentId);
-        const navEl = document.getElementById(`navBtn${key}`);
         if (tabEl) tabEl.classList.add("hidden");
-        if (navEl) navEl.className = "flex flex-col items-center justify-center text-slate-400 hover:text-slate-900";
     });
 
-    const targetContent = document.getElementById(tabMap[name] || `tabContent${name}`);
+    const navMap = {
+        dashboard: "navBtn_dashboard",
+        scanner: "navBtn_scanner",
+        autotrade: "navBtn_autotrade",
+        news: "navBtn_newsai",
+        positions: "navBtn_positions",
+        settings: "navBtn_settings"
+    };
+
+    Object.entries(navMap).forEach(([key, navId]) => {
+        const navEl = document.getElementById(navId);
+        if (navEl) navEl.className = "flex flex-col items-center justify-center text-slate-400 hover:text-slate-900 transition";
+    });
+
+    const targetContentId = tabContentMap[name];
+    const targetContent = document.getElementById(targetContentId);
     if (targetContent) targetContent.classList.remove("hidden");
 
-    const activeNav = document.getElementById(`navBtn${name}`);
-    if (activeNav) activeNav.className = "flex flex-col items-center justify-center text-[#00d09c] font-bold";
+    const activeNavId = navMap[name];
+    const activeNav = document.getElementById(activeNavId);
+    if (activeNav) activeNav.className = "flex flex-col items-center justify-center text-[#00d09c] font-bold transition";
 
-    if (name === "ShoonyaPos") {
-        syncRealBrokerBalances();
-        renderTradeHistory();
-        initSyncPositionsToMemory();
-        syncBrokerHoldingsAndOrders();
+    if (name === "positions") {
         syncServerRiskState();
-        handleOrderSymbolChange();
     }
-    if (name === "Holdings") {
-        renderHoldingsItems();
-        syncBrokerHoldingsAndOrders();
-    }
-    if (name === "NewsAi" && allFetchedNewsItems.length === 0) fetchRealFinancialNews();
-    if (name === "Ipo") {
-        fetchRealIpoData();
-        fetchRealIpoNews();
-        syncAutoTradeState();
-    }
-    if (name === "Chart") initTradingViewChart(currentSelectedAsset?.symbol || "NSE:NIFTY", currentSelectedAsset?.yahooSymbol || "");
-    if (name === "Settings") {
+    if (name === "settings") {
         updateVaultStatusBadges();
         syncRealBrokerBalances();
         syncServerRiskState();
         checkSettingsRiskGuardVisibility();
     }
+    if (name === "news") {
+        if (allFetchedNewsItems.length === 0) fetchRealFinancialNews();
+    }
+    if (name === "autotrade") {
+        syncRealBrokerBalances();
+    }
 
     window.scrollTo({ top: 0, behavior: "smooth" });
 }
+
+window.addEventListener("popstate", (event) => {
+    const state = event.state || {};
+    const tab = state.tab;
+    if (tab && tabTabs[tab]) {
+        switchTab(tab);
+    }
+});
+const tabTabs = {
+    dashboard: true,
+    scanner: true,
+    autotrade: true,
+    news: true,
+    positions: true,
+    settings: true
+};
 
 function isNseHoliday(date = new Date()) {
     const istDay = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", weekday: "short" }).format(date);
@@ -7539,16 +7650,7 @@ async function toggleIndiaAutoTrade(enableBool) {
     }
 }
 
-// Legacy function for backward compatibility - delegates to both
-async function toggleAutoTradeSwitch(enableBool) {
-    await Promise.all([
-        toggleCryptoAutoTrade(enableBool),
-        toggleIndiaAutoTrade(enableBool)
-    ]);
-}
-
 async function saveAutoTradeBudgetConfig() {
-    if (!checkProAccess()) return;
     const dailyBudgetInr = Number(document.getElementById("autoTradeDailyBudgetInput")?.value || 10000);
     const allowedMarkets = document.getElementById("autoTradeMarketScope")?.value || "ALL";
     if (!Number.isFinite(dailyBudgetInr) || dailyBudgetInr < 1000) {

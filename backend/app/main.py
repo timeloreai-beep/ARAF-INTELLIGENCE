@@ -61,10 +61,7 @@ LEGACY_BACKUP_ROOT = PROJECT_ROOT / "LEGACY_JS_BACKUP"
 
 
 def _static_asset(filename: str) -> Path:
-    static_path = STATIC_ROOT / filename
-    if static_path.is_file():
-        return static_path
-    return LEGACY_BACKUP_ROOT / filename
+    return STATIC_ROOT / filename
 
 
 async def _replication_worker(database: DatabaseHub) -> None:
@@ -78,7 +75,7 @@ async def _replication_worker(database: DatabaseHub) -> None:
 async def _news_poll_worker(engine: NewsEngine) -> None:
     while True:
         await engine.poll_due()
-        await asyncio.sleep(5)
+        await asyncio.sleep(30)
 
 
 async def _paper_position_worker(app: FastAPI) -> None:
@@ -290,7 +287,10 @@ async def lifespan(app: FastAPI):
         "crypto": ["BTCUSDT", "ETHUSDT", "PAXGUSDT"],
         "india": ["NIFTY", "BANKNIFTY", "SENSEX", "BANKEX", "RELIANCE", "HDFCBANK", "TATAMOTORS", "TCS", "INFY"],
     }
-    await price_feed_manager.start(symbols_config)
+    try:
+        await price_feed_manager.start(symbols_config)
+    except Exception as exc:
+        logger.warning("Price feed manager start failed (continuing without quotes): %s", exc)
     try:
         await app.state.mongo.ensure_indexes()
     except PyMongoError:
@@ -314,14 +314,12 @@ async def lifespan(app: FastAPI):
     automation_task = (
         asyncio.create_task(_automation_scan_worker(app))
         if get_settings().background_scanning_enabled
-        and get_settings().app_env.lower() == "production"
         and app.state.database.enabled
         else None
     )
     shoonya_login_task = (
         asyncio.create_task(_shoonya_login_worker(app))
         if get_settings().shoonya_daily_login_enabled
-        and get_settings().app_env.lower() == "production"
         and app.state.redis.enabled
         and all((
             get_settings().shoonya_api_key,
@@ -340,7 +338,7 @@ async def lifespan(app: FastAPI):
     )
     intraday_exit_task = (
         asyncio.create_task(_intraday_exit_worker(app))
-        if get_settings().app_env.lower() == "production"
+        if get_settings().app_env.lower() != "development"
         and app.state.database.enabled
         and app.state.redis.enabled
         and get_settings().shoonya_api_key

@@ -15,6 +15,7 @@ from pymongo.errors import PyMongoError
 
 from ..brokers.coindcx import CoinDCXAdapter
 from ..brokers.shoonya import ShoonyaAdapter
+from ..config import get_settings
 from ..dependencies import current_subject
 from ..models import BrokerVault
 from ..security import decrypt_broker_session, encrypt_broker_session
@@ -461,6 +462,8 @@ async def _require_approved_broker_user(request: Request, subject: str) -> None:
         raise HTTPException(status_code=503, detail="Broker account status unavailable") from exc
     if not user or not user.is_active:
         raise HTTPException(status_code=403, detail="An active user account is required")
+    if get_settings().skip_broker_kyc:
+        return
     if user.kyc_status not in {"APPROVED", "VERIFIED_COMPLIANT"}:
         raise HTTPException(status_code=403, detail="KYC approval is required for broker login")
 

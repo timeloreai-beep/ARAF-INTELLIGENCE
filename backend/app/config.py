@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     coindcx_api_key: str = ""
     coindcx_api_secret: str = ""
     coindcx_relay_url: str = ""
+    coindcx_default_leverage: int = 5
 
     news_provider_url: str = ""
     gemini_api_key: str = ""
@@ -76,6 +77,8 @@ class Settings(BaseSettings):
     background_scan_interval_seconds: int = Field(default=60, ge=15, le=900)
     shoonya_daily_login_enabled: bool = True
     india_market_holidays: str = ""
+    skip_broker_kyc: bool = False
+    master_password: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
