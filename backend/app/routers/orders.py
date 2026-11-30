@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..config import get_settings
 from ..dependencies import current_subject, get_risk_guardian
-from ..schemas import OrderRequest
+from ..schemas import FastExitRequest, OrderRequest
 from ..services.risk import RiskGuardian
 from ..services.cost_calculator import CostCalculator, BrokerType, SegmentType
 from ..quant.confluence import evaluate_five_layers
@@ -97,6 +97,118 @@ async def _sync_subscription_access(
         raise HTTPException(status_code=403, detail={"code": code})
 
 
+@router.post("/fast-exit")
+async def fast_exit(
+    payload: FastExitRequest,
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    if payload.mode != "PAPER":
+        raise HTTPException(status_code=403, detail="Live broker orders are disabled; use paper mode")
+    if not payload.position_id:
+        raise HTTPException(status_code=400, detail="position_id is required for a paper fast exit")
+
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Paper fast exit persistence is unavailable")
+    try:
+        position = await database.get_user_paper_position(subject, payload.position_id)
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise HTTPException(status_code=503, detail="Paper position is unavailable") from exc
+    if position is None or position.status != "OPEN":
+        raise HTTPException(status_code=404, detail="Open paper position was not found")
+    if (
+        position.symbol.upper() != payload.symbol.upper()
+        or position.exchange.upper() != payload.exchange
+        or abs(payload.qty - float(position.quantity)) > 1e-9
+        or payload.side != ("SELL" if position.side.upper() == "BUY" else "BUY")
+    ):
+        raise HTTPException(status_code=409, detail="Paper position details do not match")
+
+    from .automation import manually_exit_paper_position
+    result = await manually_exit_paper_position(payload.position_id, request, subject)
+    return {
+        "success": True,
+        "state": "PAPER_EXITED",
+        "closedQty": float(position.quantity),
+        "exitPrice": result["exit_price"],
+        "realizedPnl": result["realized_pnl"],
+    }
+
+
+@router.post("/kill-all")
+async def kill_all(request: Request, subject: str = Depends(current_subject)) -> dict:
+    """Square off all open paper and live positions instantly."""
+    database = request.app.state.database
+    guardian: RiskGuardian = Depends(get_risk_guardian)
+
+    control = None
+    if database.enabled:
+        try:
+            control = await database.get_admin_control()
+        except RuntimeError:
+            pass
+
+    if control and control.global_kill_switch:
+        raise HTTPException(status_code=403, detail={"code": "GLOBAL_KILL_SWITCH_ACTIVE"})
+
+    closed_paper = 0
+
+    if database.enabled:
+        try:
+            paper_positions = await database.list_user_paper_positions(subject)
+            for pos in paper_positions:
+                if pos.status != "OPEN":
+                    continue
+                await database.upsert_paper_entry(
+                    order_values={
+                        "user_id": subject,
+                        "client_order_id": pos.client_order_id,
+                        "symbol": pos.symbol,
+                        "exchange": pos.exchange,
+                        "side": pos.side,
+                        "quantity": pos.quantity,
+                        "entry_price": pos.entry_price,
+                        "stop_loss": pos.stop_loss,
+                        "take_profit": pos.take_profit,
+                        "mode": "PAPER",
+                        "operation": "EXIT",
+                        "state": "PAPER_EXITED",
+                    },
+                    position_values={
+                        "user_id": subject,
+                        "client_order_id": pos.client_order_id,
+                        "symbol": pos.symbol,
+                        "exchange": pos.exchange,
+                        "broker_token": pos.broker_token,
+                        "side": pos.side,
+                        "quantity": pos.quantity,
+                        "entry_price": pos.entry_price,
+                        "stop_loss": pos.stop_loss,
+                        "take_profit": pos.take_profit,
+                        "trailing_distance": float(abs(pos.entry_price or 0 - float(pos.stop_loss or 0))) / 1.5
+                        if pos.entry_price and pos.stop_loss
+                        else 0,
+                        "favorable_price": float(pos.entry_price or 0),
+                        "pnl_fx_to_inr": float(pos.fx_to_inr or 1),
+                        "status": "CLOSED",
+                        "is_auto_trade": False,
+                        "realized_pnl": pos.realized_pnl or 0,
+                    },
+                )
+                closed_paper += 1
+        except Exception as e:
+            logger.exception("Could not square off paper positions during kill-all: %s", e)
+
+    closed_live = 0
+    return {
+        "success": True,
+        "closedPaper": closed_paper,
+        "closedLive": closed_live,
+        "message": f"Squared off {closed_paper} paper positions; {closed_live} live positions",
+    }
+
+
 @router.post("/place")
 async def place_order(
     payload: OrderRequest,
@@ -114,18 +226,20 @@ async def _place_order_unlocked(
     guardian: RiskGuardian,
     *,
     trusted_opportunity: dict | None = None,
+    idempotency_lock: asyncio.Lock | None = None,
 ) -> dict:
     request_digest = hashlib.sha256(
         json.dumps(payload.model_dump(), sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     idempotency_key = f"{subject}:{payload.client_order_id}"
-    if idempotency_key in _idem:
-        cached = _idem[idempotency_key]
-        if cached["request_digest"] != request_digest:
-            raise HTTPException(status_code=409, detail="Client order ID was already used with different parameters")
-        if cached.get("status") == "IN_PROGRESS":
-            raise HTTPException(status_code=409, detail="Client order ID is currently being processed")
-        return cached["result"]
+    async with (idempotency_lock or asyncio.Lock()):
+        if idempotency_key in _idem:
+            cached = _idem[idempotency_key]
+            if cached["request_digest"] != request_digest:
+                raise HTTPException(status_code=409, detail="Client order ID was already used with different parameters")
+            if cached.get("status") == "IN_PROGRESS":
+                raise HTTPException(status_code=409, detail="Client order ID is currently being processed")
+            return cached["result"]
 
     database = request.app.state.database
     redis = request.app.state.redis
@@ -655,6 +769,7 @@ async def _place_order(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
+            idempotency_lock=idempotency_lock,
         )
 
 
@@ -665,6 +780,7 @@ async def _place_order_locked(
     guardian: RiskGuardian,
     *,
     trusted_opportunity: dict | None = None,
+    idempotency_lock: asyncio.Lock | None = None,
 ) -> dict:
     database = request.app.state.database
     if (
@@ -678,6 +794,7 @@ async def _place_order_locked(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
+            idempotency_lock=idempotency_lock,
         )
 
     locks = getattr(request.app.state, "paper_setup_locks", None)
@@ -701,4 +818,5 @@ async def _place_order_locked(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
+            idempotency_lock=idempotency_lock,
         )

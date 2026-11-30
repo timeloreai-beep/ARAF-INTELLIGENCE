@@ -51,19 +51,31 @@
 
     <div class="divider"></div>
 
-    <h2>Agent Swarm (100-Agent)</h2>
+    <h2>Master AI Auditors</h2>
     <div class="grid">
         <div class="row">
-            <span class="title-small">Active Agents</span>
-            <div class="pill unknown" id="swarm-agents">0</div>
+            <span class="title-small">Araf</span>
+            <div class="pill unknown" id="master-araf">Awaiting market data</div>
         </div>
         <div class="row">
-            <span class="title-small">Swarm Status</span>
-            <div class="pill unknown" id="swarm-status">Idle</div>
+            <span class="title-small">Aahil</span>
+            <div class="pill unknown" id="master-aahil">Awaiting market data</div>
         </div>
         <div class="row">
-            <span class="title-small">Last Activity</span>
-            <div class="pill unknown" id="swarm-last">—</div>
+            <span class="title-small">Auto Indian</span>
+            <div class="pill unknown" id="master-auto-indian">Awaiting market data</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Auto Crypto</span>
+            <div class="pill unknown" id="master-auto-crypto">Awaiting market data</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Manual Mother</span>
+            <div class="pill unknown" id="master-manual-mother">Awaiting market data</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Manual Father</span>
+            <div class="pill unknown" id="master-manual-father">Awaiting market data</div>
         </div>
     </div>
 
@@ -186,26 +198,37 @@
                     qc.className = 'pill ' + (data.master_statuses && data.master_statuses.araf ? 'healthy' : 'critical');
                     qc.textContent = data.master_statuses && data.master_statuses.araf ? 'Active' : 'Disabled';
 
-                    // Auto-trade status - using master_statuses.auto_indian from /api/admin/control JSON
+                    // Auto-trade remains paper-only; eligibility is not live permission.
                     const qa = document.getElementById('quant-auto-trade');
-                    qa.className = 'pill ' + (data.master_statuses && data.master_statuses.auto_indian ? 'healthy' : 'critical');
-                    qa.textContent = data.master_statuses && data.master_statuses.auto_indian ? 'Live' : 'Paper';
+                    const paperAutomationEnabled = data.auto_trade_enabled === true && !data.global_kill_switch;
+                    qa.className = 'pill ' + (paperAutomationEnabled ? 'healthy' : 'warning');
+                    qa.textContent = paperAutomationEnabled ? 'Enabled • Paper only' : 'Disabled';
 
                     // Risk status - using global_kill_switch from /api/admin/control JSON
                     const qr = document.getElementById('quant-risk');
                     qr.className = 'pill ' + (data.global_kill_switch ? 'critical' : 'healthy');
                     qr.textContent = data.global_kill_switch ? 'Kill Sw: ON' : 'Kill Sw: OFF';
 
-                    // Swarm status using master_statuses from /api/admin/control JSON
-                    const sa = document.getElementById('swarm-agents');
-                    sa.textContent = data.master_statuses && (data.master_statuses.auto_indian || data.master_statuses.auto_crypto ? '100+' : '0');
-                    sa.className = 'pill ' + (data.master_statuses && (data.master_statuses.auto_indian || data.master_statuses.auto_crypto ? 'healthy' : 'critical'));
-
-                    const ss = document.getElementById('swarm-status');
-                    ss.textContent = data.master_statuses && (data.master_statuses.auto_indian || data.master_statuses.auto_crypto ? 'Running' : 'Idle');
-
-                    const sl = document.getElementById('swarm-last');
-                    sl.textContent = '—';
+                    const masterStatusKeys = {
+                        "master-araf": "araf",
+                        "master-aahil": "aahil",
+                        "master-auto-indian": "auto_indian",
+                        "master-auto-crypto": "auto_crypto",
+                        "master-manual-mother": "manual_mother",
+                        "master-manual-father": "manual_father"
+                    };
+                    Object.entries(masterStatusKeys).forEach(([elementId, statusKey]) => {
+                        const pill = document.getElementById(elementId);
+                        const statuses = data.master_statuses || {};
+                        if (!Object.prototype.hasOwnProperty.call(statuses, statusKey)) {
+                            pill.className = "pill unknown";
+                            pill.textContent = "Awaiting market data";
+                        } else {
+                            const eligible = statuses[statusKey] === true;
+                            pill.className = "pill " + (eligible ? "healthy" : "warning");
+                            pill.textContent = eligible ? "Eligible" : "Not eligible";
+                        }
+                    });
                 })
                 .catch(() => {});
 

@@ -274,29 +274,60 @@ class UniverseScanner:
         interval: str = "15m",
         limit: int = 120,
     ) -> list[dict]:
-        if interval not in {"5m", "15m", "1h"}:
+        interval_ms = {
+            "1m": 60_000,
+            "5m": 300_000,
+            "15m": 900_000,
+            "1h": 3_600_000,
+            "1d": 86_400_000,
+        }.get(interval)
+        if interval_ms is None:
             raise ValueError("Unsupported crypto candle interval")
-        symbol = symbol.upper()
+        symbol = symbol.upper().replace("B-", "").replace("_", "").replace("-", "")
         if not symbol.endswith("USDT") or not symbol.isalnum():
-            raise ValueError("A Binance USDT symbol is required")
+            raise ValueError("A CoinDCX USDT symbol is required")
+        count = min(max(limit, 16), 200 if interval == "5m" else 500)
+        end_time = int(datetime.now(timezone.utc).timestamp() * 1000)
+        pair = f"B-{symbol[:-4]}_USDT"
+        request_interval = "1m" if interval == "5m" else interval
+        request_interval_ms = 60_000 if interval == "5m" else interval_ms
+        start_time = end_time - interval_ms * count
+        if interval == "5m":
+            start_time = (end_time // interval_ms) * interval_ms - interval_ms * count
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                "https://api.binance.com/api/v3/klines",
-                params={"symbol": symbol, "interval": interval, "limit": min(max(limit, 16), 500)},
+                "https://public.coindcx.com/market_data/candles",
+                params={
+                    "pair": pair,
+                    "interval": request_interval,
+                    "startTime": start_time,
+                    "endTime": end_time,
+                },
                 timeout=aiohttp.ClientTimeout(total=12),
             ) as response:
                 response.raise_for_status()
-                rows = await response.json()
+                payload = await response.json()
+
+        rows = payload.get("data", payload.get("candles")) if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            raise ValueError("CoinDCX returned an invalid candle response")
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         candles = []
         for row in rows:
-            if not isinstance(row, list) or len(row) < 7:
+            if not isinstance(row, dict):
                 continue
-            timestamp, close_time = int(row[0]), int(row[6])
+            try:
+                timestamp = int(row["time"])
+                values = [
+                    float(row[key])
+                    for key in ("open", "high", "low", "close", "volume")
+                ]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("CoinDCX returned an invalid candle row") from exc
+            close_time = timestamp + request_interval_ms - 1
             if close_time >= now_ms:
                 continue
-            values = [float(row[index]) for index in (1, 2, 3, 4, 5)]
             open_price, high, low, close, volume = values
             if (
                 not all(math.isfinite(value) for value in values)
@@ -316,4 +347,26 @@ class UniverseScanner:
                 "volume": volume,
                 "is_closed": True,
             })
-        return candles
+        candles.sort(key=lambda candle: candle["time"])
+        if interval == "5m":
+            grouped: dict[int, list[dict]] = {}
+            for candle in candles:
+                bucket = candle["time"] // interval_ms * interval_ms
+                grouped.setdefault(bucket, []).append(candle)
+            candles = []
+            for bucket, minute_bars in sorted(grouped.items()):
+                minute_bars.sort(key=lambda candle: candle["time"])
+                expected_times = [bucket + minute * request_interval_ms for minute in range(5)]
+                if [bar["time"] for bar in minute_bars] != expected_times:
+                    continue
+                candles.append({
+                    "time": bucket,
+                    "close_time": bucket + interval_ms - 1,
+                    "open": minute_bars[0]["open"],
+                    "high": max(bar["high"] for bar in minute_bars),
+                    "low": min(bar["low"] for bar in minute_bars),
+                    "close": minute_bars[-1]["close"],
+                    "volume": sum(bar["volume"] for bar in minute_bars),
+                    "is_closed": True,
+                })
+        return candles[-count:]

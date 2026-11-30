@@ -19,6 +19,16 @@ from ..brokers.coindcx import CoinDCXAdapter
 from ..brokers.shoonya import ShoonyaAdapter
 from ..dependencies import current_subject
 from ..quant.engines import analyze_quant_features, evaluate_engine_suite
+from ..quant.india_310_logic import (
+    auto_indian_evaluate,
+    compute_araf_confluence,
+    manual_mother_evaluate,
+)
+from ..quant.crypto_25_logic import (
+    auto_crypto_evaluate,
+    compute_aahil_confluence,
+    manual_father_evaluate,
+)
 from ..schemas import OrderRequest
 from ..services.apex_predator import (
     detect_retail_trap,
@@ -26,7 +36,6 @@ from ..services.apex_predator import (
     volume_profile_confirmation,
 )
 from ..services.automation import OpportunityHub, trading_day_ist
-from ..services.ai_swarm import get_ai_swarm_service
 from ..services.paper_lifecycle import (
     MANUAL_EXIT_COOLDOWN,
     close_paper_position_manually,
@@ -445,13 +454,6 @@ async def manually_exit_paper_position(
             side=position.side,
             blocked_until=datetime.now(timezone.utc) + MANUAL_EXIT_COOLDOWN,
         )
-        # Terminate AI Swarm for this closed order
-        try:
-            swarm = await get_ai_swarm_service(request.app)
-            await swarm.terminate_swarm(position.client_order_id, closed["exit_reason"] or "MANUAL_EXIT")
-            logger.info("AI Swarm terminated for manual exit order %s", position.client_order_id)
-        except Exception as swarm_exc:
-            logger.exception("Failed to terminate AI Swarm for manual exit: %s", swarm_exc)
         return {
             "success": True,
             "position_id": position.id,
@@ -747,6 +749,85 @@ async def scan_for_opportunities(
                     "session": {"is_open": True, "state": "CRYPTO_24_7"} if payload.market == "CRYPTO" else market_status,
                     "scorecard": {"total_recorded": 0, "reject_rate_pct": 0},
                 })
+                if payload.market == "CRYPTO":
+                    master_result = compute_aahil_confluence(bars)
+                    auto_result = auto_crypto_evaluate(bars)
+                    manual_result = manual_father_evaluate(bars)
+                    master_score = master_result["confluence_pct"]
+                    auto_eligible = (
+                        auto_result["auto_trade_eligible"]
+                        and auto_result["direction"] == candidate_side
+                    )
+                    manual_eligible = (
+                        manual_result["father_eligible"]
+                        and manual_result["direction"] == candidate_side
+                    )
+                    auditor_results = {
+                        "Aahil": {
+                            "direction": master_result["direction"],
+                            "confluence_pct": master_result["confluence_pct"],
+                        },
+                        "Auto Crypto": {
+                            "direction": auto_result["direction"],
+                            "confluence_pct": auto_result["aahil_confluence"],
+                            "eligible": auto_eligible,
+                        },
+                        "Manual Father": {
+                            "direction": manual_result["direction"],
+                            "confluence_pct": manual_result["adjusted_score"],
+                            "eligible": manual_eligible,
+                            "human_confirmation_required": True,
+                        },
+                    }
+                else:
+                    master_result = compute_araf_confluence(bars)
+                    auto_result = auto_indian_evaluate(
+                        bars,
+                        category="indian",
+                        base_side=candidate_side,
+                        ltp=float(bars[-1].get("close") or 0),
+                    )
+                    manual_result = manual_mother_evaluate(bars)
+                    master_score = master_result["confluence_pct"]
+                    auto_eligible = (
+                        auto_result["auto_trade_eligible"]
+                        and auto_result["direction"] == candidate_side
+                    )
+                    manual_eligible = (
+                        manual_result["manual_eligible"]
+                        and manual_result["direction"] == candidate_side
+                    )
+                    auditor_results = {
+                        "Araf": {
+                            "direction": master_result["direction"],
+                            "confluence_pct": master_result["confluence_pct"],
+                        },
+                        "Auto Indian": {
+                            "direction": auto_result["direction"],
+                            "confluence_pct": auto_result["confluence_pct"],
+                            "eligible": auto_eligible,
+                        },
+                        "Manual Mother": {
+                            "direction": manual_result["direction"],
+                            "confluence_pct": manual_result["adjusted_score"],
+                            "eligible": manual_eligible,
+                            "human_confirmation_required": True,
+                        },
+                    }
+                report["masterName"] = "Aahil" if payload.market == "CRYPTO" else "Araf"
+                report["masterConfluence"] = master_score
+                report["masterAuditors"] = auditor_results
+                report["manualEligible"] = manual_eligible
+                report["fusionScore"] = max(
+                    0,
+                    min(100, round((int(report["fusionScore"]) * 0.35) + (master_score * 0.65))),
+                )
+                report["autoTradeEligible"] = bool(
+                    report["fusionScore"] >= 95
+                    and report["allRequiredPass"]
+                    and master_score >= 95
+                    and auto_eligible
+                )
                 report["execution"] = {
                     "broker": "SHOONYA" if payload.market == "INDIA" else "COINDCX",
                     "segment": "EQ" if payload.market == "INDIA" else "FUTURES",
@@ -926,25 +1007,6 @@ async def scan_for_opportunities(
                             except (RuntimeError, SQLAlchemyError) as exc:
                                 logger.warning("Failed to save auto-trade execution log: %s", type(exc).__name__)
 
-                            # Activate 100-Agent AI Swarm for this open order
-                            try:
-                                swarm = await get_ai_swarm_service(request.app)
-                                await swarm.start_swarm_for_order(
-                                    order_id=placed.get("client_order_id", auto_order.client_order_id),
-                                    symbol=opportunity["orderKey"],
-                                    side=opportunity["side"],
-                                    entry_price=opportunity["entry"],
-                                    stop_loss=opportunity["sl"],
-                                    take_profit=opportunity["target"],
-                                    trailing_sl=opportunity.get("trailingDistance", 0) or abs(opportunity["entry"] - opportunity["sl"]),
-                                    quantity=opportunity["quantity"],
-                                    exchange=opportunity["exchange"],
-                                    broker_token=opportunity.get("brokerToken", ""),
-                                    is_auto_trade=True,
-                                )
-                                logger.info("AI Swarm activated for auto-trade order %s", placed.get("client_order_id"))
-                            except Exception as swarm_exc:
-                                logger.exception("Failed to activate AI Swarm for auto-trade: %s", swarm_exc)
                         except HTTPException as exc:
                             auto_state = f"BLOCKED: {exc.detail}"
                             logger.warning(
@@ -1039,23 +1101,4 @@ async def claim_opportunity(
         request.app.state.risk_guardian,
         trusted_opportunity=opportunity,
     )
-    # Activate 100-Agent AI Swarm for this manual open order
-    try:
-        swarm = await get_ai_swarm_service(request.app)
-        await swarm.start_swarm_for_order(
-            order_id=result.get("client_order_id", order.client_order_id),
-            symbol=opportunity["orderKey"],
-            side=opportunity["side"],
-            entry_price=opportunity["entry"],
-            stop_loss=opportunity["sl"],
-            take_profit=opportunity["target"],
-            trailing_sl=opportunity.get("trailingDistance", 0) or abs(opportunity["entry"] - opportunity["sl"]),
-            quantity=opportunity["quantity"],
-            exchange=opportunity["exchange"],
-            broker_token=opportunity.get("brokerToken", ""),
-            is_auto_trade=False,
-        )
-        logger.info("AI Swarm activated for manual order %s", result.get("client_order_id"))
-    except Exception as swarm_exc:
-        logger.exception("Failed to activate AI Swarm for manual order: %s", swarm_exc)
     return {"success": True, "opportunity_id": opportunity_id, "order": result}

@@ -109,30 +109,29 @@ async def get_control(
             logger.exception("Could not load persisted admin controls")
             raise HTTPException(status_code=503, detail="Admin control persistence is unavailable") from exc
     
-    # Compute master confluences from live data
-    ohlcv_data = getattr(request.app.state, 'last_ohlcv_data', None)
     master_statuses = {}
-    if ohlcv_data:
-        from backend.app.quant.india_310_logic import compute_araf_confluence, auto_indian_evaluate, manual_mother_evaluate
-        araf = compute_araf_confluence(ohlcv_data)
-        auto_indian = auto_indian_evaluate(ohlcv_data)
-        manual_mother = manual_mother_evaluate(ohlcv_data)
-        
-        # Aaraf: Auto Indian gate >= 95%
-        master_statuses["araf"] = araf["confluence_pct"] >= 95
-        # Aahil: Crypto confluence (will be filled in by separate endpoint)
-        master_statuses["auto_indian"] = auto_indian["auto_trade_eligible"]
-        master_statuses["manual_mother"] = manual_mother.get("manual_status", "MARGINAL") in ("PASS", "MARGINAL")
-    else:
-        # Default: all blocked without data
-        master_statuses = {
-            "araf": False,
-            "aahil": False, 
-            "auto_indian": False,
-            "auto_crypto": False,
-            "manual_mother": False,
-            "manual_father": False,
-        }
+    master_status_keys = {
+        "Araf": "araf",
+        "Aahil": "aahil",
+        "Auto Indian": "auto_indian",
+        "Auto Crypto": "auto_crypto",
+        "Manual Mother": "manual_mother",
+        "Manual Father": "manual_father",
+    }
+    latest_audits = {}
+    for audit in getattr(request.app.state, "master_auditor_verdicts", {}).values():
+        timestamp = audit.get("updated_at", "")
+        for name, result in (audit.get("auditors") or {}).items():
+            status_key = master_status_keys.get(name)
+            if status_key and (
+                status_key not in latest_audits
+                or timestamp > latest_audits[status_key][0]
+            ):
+                latest_audits[status_key] = (timestamp, result)
+    master_statuses = {
+        status_key: result.get("eligible") is True
+        for status_key, (_, result) in latest_audits.items()
+    }
     
     return {
         "success": True,

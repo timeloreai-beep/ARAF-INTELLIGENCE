@@ -389,8 +389,8 @@ def chapter2_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
     # STR25: Multi-timeframe alignment
     # Simple check: higher timeframe trend aligns with current
     if n >= 20:
-        higher_high = max(highs[-20])
-        lower_low = min(lows[-20])
+        higher_high = max(highs[-20:])
+        lower_low = min(lows[-20:])
         current_trend = "UP" if closes[-1] > opens[-1] else "DOWN"
         alignment = (current_trend == "UP" and closes[-1] > higher_high * 0.98) or \
                     (current_trend == "DOWN" and closes[-1] < lower_low * 1.02)

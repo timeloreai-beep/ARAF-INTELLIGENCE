@@ -5,7 +5,7 @@ SHIKARI ENGINE - MODULE E8 VERIFICATION SCRIPT
 Demonstrates real terminal evidence of:
 (a) Retail Stop-Hunt Sweep & Reclaim with RVOL spike -> HUNTER_SWEEP_RECLAIM
 (b) Crypto Parabolic Pump + Whale Ask Wall Distribution -> WHALE_DUMP_WARNING & VETO
-(c) Hunter Unwinding -> 100-Agent Swarm IMMEDIATE EXIT trigger
+(c) Hunter Unwinding -> market-risk signal
 """
 
 import sys

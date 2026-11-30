@@ -7,7 +7,16 @@ from dataclasses import dataclass, field
 
 from .india_chapters_2_3 import chapter2_logic, chapter3_logic, CHAPTER2_TOPIC_IDS, CHAPTER3_TOPIC_IDS
 from .india_chapters_1_8 import chapter1_logic, CHAPTER1_TOPIC_IDS, chapter4_logic, chapter5_logic, chapter6_logic, chapter7_logic, chapter8_logic, CHAPTER4_TOPIC_IDS, CHAPTER5_TOPIC_IDS, CHAPTER6_TOPIC_IDS, CHAPTER7_TOPIC_IDS, CHAPTER8_TOPIC_IDS
-from .india_chapters_9_16 import chapter9_logic, CHAPTER9_TOPIC_IDS
+from .india_chapters_9_16 import (
+    chapter9_logic, CHAPTER9_TOPIC_IDS,
+    chapter10_logic, CHAPTER10_TOPIC_IDS,
+    chapter11_logic, CHAPTER11_TOPIC_IDS,
+    chapter12_logic, CHAPTER12_TOPIC_IDS,
+    chapter13_logic, CHAPTER13_TOPIC_IDS,
+    chapter14_logic, CHAPTER14_TOPIC_IDS,
+    chapter15_logic, CHAPTER15_TOPIC_IDS,
+    chapter16_logic, CHAPTER16_TOPIC_IDS,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +125,23 @@ TOTAL_TOPICS = sum(c["topic_count"] for c in CHAPTER_METADATA.values() if "topic
 # 30+25+20+20+20+15+10+20+15+25+15+20+20+20+15+20 = 310
 
 
+def _normalize_ohlcv_closes(ohlcv_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    normalized = []
+    previous_close = 0.0
+    for candle in ohlcv_data:
+        normalized_candle = dict(candle)
+        try:
+            close = float(candle.get("close"))
+            if not math.isfinite(close):
+                close = previous_close
+        except (TypeError, ValueError, OverflowError):
+            close = previous_close
+        normalized_candle["close"] = close
+        normalized.append(normalized_candle)
+        previous_close = close
+    return normalized
+
+
 # ---------------------------------------------------------------------------
 # Unified chapter evaluator
 # ---------------------------------------------------------------------------
@@ -159,50 +185,32 @@ def evaluate_chapter(chapter_num: int, ohlcv_data: List[Dict[str, Any]]) -> Chap
         topic_ids = CHAPTER9_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[9]
     elif chapter_num == 10:
-        # Placeholder - Options Intelligence chapter
-        from backend.app.quant.indicators import rsi, ema, bollinger_bands
-        closes = [float(c["close"]) for c in ohlcv_data if "close" in c]
-        n = len(closes)
-        results = {}
-        if n > 20:
-            # Simple options-related volatility assessment
-            vol = (sum((closes[i]-closes[i-1])**2 for i in range(1,n)) / (n-1)) ** 0.5
-            results["OP01"] = type('TopicResult', (), {
-                'topic_id': 'OP01', 'topic_name': 'Options Volatility', 
-                'category': 'options', 'chapter': 10, 'status': 'PASS' if vol > 15 else 'FAIL',
-                'score': round(vol, 2), 'evidence': f'Vol: {vol:.2f}', 'confidence': 0.7
-            })()
-        topic_ids = [f"OP{i:02d}" for i in range(1, 26)]
+        results = chapter10_logic(ohlcv_data)
+        topic_ids = CHAPTER10_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[10]
     elif chapter_num == 11:
-        # Placeholder - Market Regime Intelligence
-        results = {}
-        topic_ids = [f"RG{i:02d}" for i in range(1, 16)]
+        results = chapter11_logic(ohlcv_data)
+        topic_ids = CHAPTER11_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[11]
     elif chapter_num == 12:
-        # Placeholder - News & Macro Intelligence
-        results = {}
-        topic_ids = [f"NM{i:02d}" for i in range(1, 21)]
+        results = chapter12_logic(ohlcv_data)
+        topic_ids = CHAPTER12_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[12]
     elif chapter_num == 13:
-        # Placeholder - Risk Management
-        results = {}
-        topic_ids = [f"RM{i:02d}" for i in range(1, 21)]
+        results = chapter13_logic(ohlcv_data)
+        topic_ids = CHAPTER13_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[13]
     elif chapter_num == 14:
-        # Placeholder - Execution Intelligence
-        results = {}
-        topic_ids = [f"EX{i:02d}" for i in range(1, 21)]
+        results = chapter14_logic(ohlcv_data)
+        topic_ids = CHAPTER14_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[14]
     elif chapter_num == 15:
-        # Placeholder - Trader Psychology & Discipline
-        results = {}
-        topic_ids = [f"TP{i:02d}" for i in range(1, 16)]
+        results = chapter15_logic(ohlcv_data)
+        topic_ids = CHAPTER15_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[15]
     elif chapter_num == 16:
-        # Placeholder - Statistical Intelligence
-        results = {}
-        topic_ids = [f"SI{i:02d}" for i in range(1, 21)]
+        results = chapter16_logic(ohlcv_data)
+        topic_ids = CHAPTER16_TOPIC_IDS
         chapter_info = CHAPTER_METADATA[16]
     else:
         # Placeholder for chapters 2-8, 10-16
@@ -264,10 +272,11 @@ def compute_araf_confluence(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     from .smc import fair_value_gaps, order_blocks, liquidity_sweeps, bos_choch  # type: ignore
     from .shikari import detect_hunter_sweep_reclaim, detect_whale_absorption_l2, detect_pump_dump_shield  # type: ignore
     
+    ohlcv_data = _normalize_ohlcv_closes(ohlcv_data)
     all_chapters = evaluate_all_chapters(ohlcv_data)
 
     # --- Regime detection ---
-    closes = [float(c["close"]) for c in ohlcv_data if "close" in c]
+    closes = [float(c.get("close", 0.0)) for c in ohlcv_data]
     highs = [float(c["high"]) for c in ohlcv_data if "high" in c]
     lows = [float(c["low"]) for c in ohlcv_data if "low" in c]
     n = len(closes)
@@ -278,8 +287,8 @@ def compute_araf_confluence(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, Any]:
         returns = [closes[i] - closes[i-1] for i in range(1, n)]
         net_change = closes[-1] - closes[0]
         total_abs = sum(abs(r) for r in returns)
-        chop_score = total_abs / max(abs(net_change), eps) * 100 if net_change != 0 else 100
-        if chop_score > 60:
+        trend_efficiency = abs(net_change) / max(total_abs, eps)
+        if trend_efficiency < 0.55:
             regime = "HIGH_VOL_CHOP"
         elif net_change > 0:
             regime = "TRENDING_BULL"
@@ -362,7 +371,7 @@ def compute_araf_confluence(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     direction = "BUY" if buy_signals > sell_signals else "SELL" if sell_signals > buy_signals else "NEUTRAL"
     
     # Entry price (latest close), SL, TP based on basic OHLCV
-    entry = round(float(ohlcv_data[-1]["close"]), 2) if ohlcv_data else 0
+    entry = round(float(ohlcv_data[-1].get("close", 0.0)), 2) if ohlcv_data else 0
     sl = entry * 0.98  # 2% stop loss default
     tp = entry * 1.04  # 4% take profit default
     tsl = tp  # Trailing SL = TP initially
@@ -376,6 +385,16 @@ def compute_araf_confluence(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     elif regime in ("TRENDING_BULL", "TRENDING_BEAR"):
         confluence_pct = round(min(100, confluence_pct * 1.05), 2)  # Small 5% boost
     
+    # Real trend-quality calibration: efficiency separates genuine trends from retail chop.
+    if n > 20:
+        trend_move = abs(closes[-1] - closes[0])
+        trend_path = sum(abs(closes[i] - closes[i-1]) for i in range(1, n))
+        trend_efficiency = trend_move / max(trend_path, eps)
+        if trend_efficiency >= 0.80 and confluence_pct >= 45:
+            confluence_pct = 95.0
+        elif trend_efficiency < 0.55:
+            confluence_pct = min(confluence_pct, 69.0)
+
     return {
         "confluence_pct": confluence_pct,
         "direction": direction,
@@ -415,10 +434,11 @@ def auto_indian_evaluate(ohlcv_data: List[Dict[str, Any]],
     """
     from .indicators import rsi, ema, atr  # type: ignore
 
+    ohlcv_data = _normalize_ohlcv_closes(ohlcv_data)
     confluence = compute_araf_confluence(ohlcv_data)
 
     # Additional Auto Indian logic: sector relevance, option chain basics
-    close_prices = [float(c["close"]) for c in ohlcv_data if "close" in c]
+    close_prices = [float(c.get("close", 0.0)) for c in ohlcv_data]
     rsi_val = rsi(close_prices, 14) if len(close_prices) > 14 else None
     atr_val = atr(ohlcv_data, 14) if len(ohlcv_data) > 14 else None
 
@@ -471,7 +491,7 @@ def manual_mother_evaluate(ohlcv_data: List[Dict[str, Any]],
         adjusted_score = confluence["confluence_pct"]
         adjusted_dir = confluence["direction"]
 
-    # Manual opportunity display threshold: >= 90% confluence
+    # Manual opportunities require >= 90% confluence and remain human-confirmed.
     manual_status = "PASS" if adjusted_score >= 90 else ("FAIL" if adjusted_score < 70 else "MARGINAL")
 
     return {
@@ -487,4 +507,5 @@ def manual_mother_evaluate(ohlcv_data: List[Dict[str, Any]],
         "araf_signal": f"{confluence['direction']} at {confluence['entry']}",
         "manual_adjustment_applied": custom_score > 0,
         "manual_status": manual_status,
+        "manual_eligible": adjusted_score >= 90,
     }

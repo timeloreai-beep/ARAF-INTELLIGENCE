@@ -66,6 +66,8 @@ class CostCalculator:
     SLIPPAGE_BPS_OPTIONS = 10
     SLIPPAGE_BPS_CRYPTO = 2
 
+    MAX_SLIPPAGE_PCT = 0.05  # 5% max slippage buffer as % of turnover
+
     @classmethod
     def calculate_shoonya_costs(
         cls,
@@ -105,6 +107,9 @@ class CostCalculator:
             slippage_bps = cls.SLIPPAGE_BPS_OPTIONS
 
         slippage_buffer = turnover * slippage_bps / 10000 * 2
+        # Max-cap check: slippage buffer cannot exceed 5% of turnover
+        max_allowed_slippage = turnover * cls.MAX_SLIPPAGE_PCT
+        slippage_buffer = min(slippage_buffer, max_allowed_slippage)
 
         total_costs = brokerage + stt + exchange_txn + gst + stamp_duty + slippage_buffer
         net_reward = gross_reward - total_costs
@@ -167,6 +172,9 @@ class CostCalculator:
         # NOT on Futures leverage trades. Remove TDS from futures cost math.
         gst = trading_fee * cls.COINDCX_GST_PCT / 100
         slippage_buffer = turnover * cls.SLIPPAGE_BPS_CRYPTO / 10000 * 2 * fx_to_inr
+        # Max-cap check: slippage buffer cannot exceed 5% of turnover (in INR)
+        max_allowed_slippage = turnover * cls.MAX_SLIPPAGE_PCT * fx_to_inr
+        slippage_buffer = min(slippage_buffer, max_allowed_slippage)
 
         total_costs = trading_fee + gst + slippage_buffer
         net_reward = gross_reward - total_costs

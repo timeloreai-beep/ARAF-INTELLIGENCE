@@ -138,7 +138,8 @@ class OpportunityHub:
         )
         if (
             not isinstance(score, int)
-            or score < 70
+            or score < 90
+            or report.get("manualEligible") is not True
             or side not in {"BUY", "SELL"}
             or not report.get("allRequiredPass")
             or not report.get("isLiveVerified")
@@ -173,7 +174,8 @@ class OpportunityHub:
         current = now or datetime.now(timezone.utc)
         expires_at = current + timedelta(seconds=OPPORTUNITY_TTL_SECONDS)
         execution_eligible = (
-            score >= 70
+            score >= 90
+            and report.get("manualEligible") is True
             and bool((report.get("apexSetup") or {}).get("allowed"))
             and opportunity_rr(plan) >= 2
         )
@@ -274,6 +276,7 @@ class OpportunityHub:
             "capitalUsedInr": plan["capital_used_inr"],
             "fxToInr": fx_to_inr,
             "trailingDistance": plan["trailing_distance"],
+            "masterAuditors": report.get("masterAuditors", {}),
             "rrRatio": round(
                 abs(plan["take_profit"] - plan["entry"])
                 / abs(plan["entry"] - plan["stop_loss"]),

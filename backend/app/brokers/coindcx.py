@@ -8,6 +8,7 @@ import logging
 import math
 import random
 import time
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from typing import Any
 
@@ -16,6 +17,7 @@ from httpx import AsyncBaseTransport
 
 from ..config import get_settings
 from .base import BrokerAdapter, BrokerOrderResult, BrokerQuote
+from .rate_limit import BrokerRateLimitBackoff
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +37,21 @@ class CoinDCXAdapter(BrokerAdapter):
     BASE_BACKOFF_SECONDS = 5
     MAX_BACKOFF_SECONDS = 60
     WATCHDOG_INTERVAL_SECONDS = 30
+    POSITION_PAGE_SIZE = 50
+    MAX_POSITION_PAGES = 100
 
-    def __init__(self, transport: AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: AsyncBaseTransport | None = None,
+        *,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        on_reconnect: Callable[[CoinDCXAdapter], Awaitable[None]] | None = None,
+    ) -> None:
         settings = get_settings()
-        self.api_key = settings.coindcx_api_key
-        self.api_secret = settings.coindcx_api_secret
+        self.api_key = api_key if api_key is not None else settings.coindcx_api_key
+        self.api_secret = api_secret if api_secret is not None else settings.coindcx_api_secret
+        self.on_reconnect = on_reconnect
         self.transport = transport
         self._connection_state = ConnectionState.DISCONNECTED
         self._reconnect_attempt = 0
@@ -47,6 +59,7 @@ class CoinDCXAdapter(BrokerAdapter):
         self._watchdog_task: asyncio.Task | None = None
         self._watchdog_running = False
         self._lock = asyncio.Lock()
+        self.rate_limit_backoff = BrokerRateLimitBackoff("CoinDCX")
 
     @property
     def connection_state(self) -> ConnectionState:
@@ -76,14 +89,26 @@ class CoinDCXAdapter(BrokerAdapter):
         self._connection_state = ConnectionState.CONNECTED
         self._reconnect_attempt = 0
 
+    async def _complete_reconnect(self) -> None:
+        self._reset_reconnect_state()
+        self._last_successful_ping = time.monotonic()
+        if self.on_reconnect:
+            try:
+                await self.on_reconnect(self)
+            except RuntimeError:
+                self._connection_state = ConnectionState.DISCONNECTED
+                raise
+
     async def _test_connectivity(self) -> bool:
         try:
             async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(self.PUBLIC_PRICE_URL)
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
             response.raise_for_status()
             data = response.json()
             return isinstance(data, (dict, list)) and bool(data)
-        except (httpx.HTTPError, OSError, json.JSONDecodeError):
+        except (httpx.HTTPError, OSError, json.JSONDecodeError, RuntimeError):
             return False
 
     async def _authenticated_request(self) -> bool:
@@ -93,6 +118,7 @@ class CoinDCXAdapter(BrokerAdapter):
             payload = {"timestamp": int(time.time() * 1000)}
             signature = self._signature(payload)
             async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/users/balances",
                     json=payload,
@@ -101,7 +127,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-            response.raise_for_status()
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
             return response.status_code < 300
         except (httpx.HTTPError, OSError, RuntimeError):
             return False
@@ -116,7 +142,12 @@ class CoinDCXAdapter(BrokerAdapter):
                 self._reset_reconnect_state()
                 self._last_successful_ping = time.monotonic()
                 positions = await self.get_positions()
-                return {"stat": "Ok", "linked": True, "positions_count": len(positions)}
+                return {
+                    "stat": "Ok",
+                    "linked": True,
+                    "positions_count": len(positions),
+                    "positions": positions,
+                }
             else:
                 self._connection_state = ConnectionState.DISCONNECTED
                 raise RuntimeError("CoinDCX public API connectivity test failed")
@@ -132,8 +163,7 @@ class CoinDCXAdapter(BrokerAdapter):
                 try:
                     connected = await self._test_connectivity()
                     if connected and await self._authenticated_request():
-                        self._reset_reconnect_state()
-                        self._last_successful_ping = time.monotonic()
+                        await self._complete_reconnect()
                         logger.info("CoinDCX smart reconnect successful")
                         return True
                 except (httpx.HTTPError, OSError) as exc:
@@ -186,7 +216,7 @@ class CoinDCXAdapter(BrokerAdapter):
                     if self._connection_state != ConnectionState.CONNECTED:
                         logger.info("CoinDCX connectivity restored")
                         if await self._authenticated_request():
-                            self._reset_reconnect_state()
+                            await self._complete_reconnect()
                 else:
                     if self._connection_state == ConnectionState.CONNECTED:
                         logger.warning("CoinDCX connectivity lost, initiating reconnect")
@@ -206,16 +236,22 @@ class CoinDCXAdapter(BrokerAdapter):
         return hmac.new(self.api_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
 
     async def get_quote(self, symbol: str, exchange: str = "COINDCX") -> BrokerQuote | None:
-        await self.ensure_connected()
+        if not await self.ensure_connected():
+            raise RuntimeError("CoinDCX reconnect failed; quote not requested")
         raw_pair = symbol.upper()
         pair = raw_pair.replace("/", "").replace("_", "").replace("-", "")
         if raw_pair.startswith("B-") and raw_pair.endswith("_USDT"):
             market_pair = raw_pair
         else:
             market_pair = f"B-{pair[:-4]}_USDT" if pair.endswith("USDT") else f"B-{pair}_USDT"
-        async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
-            response = await client.get(self.PUBLIC_PRICE_URL)
-        response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
+                response = await client.get(self.PUBLIC_PRICE_URL)
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+        except (httpx.HTTPError, OSError, RuntimeError):
+            self._connection_state = ConnectionState.DISCONNECTED
+            raise
         data = response.json()
         prices = data.get("prices", data) if isinstance(data, dict) else {}
         quote = None
@@ -235,8 +271,14 @@ class CoinDCXAdapter(BrokerAdapter):
     async def place_order(self, **kwargs: Any) -> BrokerOrderResult:
         if not self.api_key or not self.api_secret:
             raise RuntimeError("CoinDCX credentials are incomplete")
-        await self.ensure_connected()
-        leverage = kwargs.get("leverage") or get_settings().coindcx_default_leverage
+        if not await self.ensure_connected():
+            raise RuntimeError("CoinDCX reconnect failed; order not submitted")
+        configured_max = max(1, int(get_settings().coindcx_default_leverage))
+        try:
+            requested = int(kwargs.get("leverage") or configured_max)
+        except (TypeError, ValueError):
+            requested = configured_max
+        leverage = max(1, min(requested, configured_max))
         payload = {
             "timestamp": int(time.time() * 1000),
             "order": {
@@ -252,15 +294,21 @@ class CoinDCXAdapter(BrokerAdapter):
             },
         }
         signature = self._signature(payload)
-        async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
-            response = await client.post(
-                f"{self.BASE_URL}/exchange/v1/derivatives/futures/orders/create",
-                json=payload,
-                headers={
-                    "X-AUTH-APIKEY": self.api_key,
-                    "X-AUTH-SIGNATURE": signature,
-                },
-            )
+        try:
+            async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
+                response = await client.post(
+                    f"{self.BASE_URL}/exchange/v1/derivatives/futures/orders/create",
+                    json=payload,
+                    headers={
+                        "X-AUTH-APIKEY": self.api_key,
+                        "X-AUTH-SIGNATURE": signature,
+                    },
+                )
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+        except (httpx.HTTPError, OSError, RuntimeError):
+            self._connection_state = ConnectionState.DISCONNECTED
+            raise
         data = response.json()
         order_id = str(data.get("id") or data.get("order_id") or "")
         accepted = response.status_code < 300 and bool(order_id)
@@ -275,34 +323,63 @@ class CoinDCXAdapter(BrokerAdapter):
     async def get_positions(self) -> list[dict[str, Any]]:
         if not self.api_key or not self.api_secret:
             raise RuntimeError("CoinDCX credentials are incomplete")
-        await self.ensure_connected()
-        payload = {"timestamp": int(time.time() * 1000), "page": "1", "size": "50"}
-        signature = self._signature(payload)
+        if not await self.ensure_connected():
+            raise RuntimeError("CoinDCX reconnect failed; positions not requested")
+        positions: list[dict[str, Any]] = []
+        seen_pages: set[str] = set()
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
-            response = await client.post(
-                f"{self.BASE_URL}/exchange/v1/derivatives/futures/positions",
-                json=payload,
-                headers={
-                    "X-AUTH-APIKEY": self.api_key,
-                    "X-AUTH-SIGNATURE": signature,
-                },
-            )
-        response.raise_for_status()
-        data = response.json()
-        if isinstance(data, dict):
-            rows = data.get("positions")
-            if isinstance(rows, list):
-                return rows
-            raise RuntimeError("CoinDCX position request failed")
-        if not isinstance(data, list):
-            raise ValueError("CoinDCX returned an invalid positions response")
-        return data
+            for page in range(1, self.MAX_POSITION_PAGES + 1):
+                payload = {
+                    "timestamp": int(time.time() * 1000),
+                    "page": str(page),
+                    "size": str(self.POSITION_PAGE_SIZE),
+                }
+                signature = self._signature(payload)
+                try:
+                    await self.rate_limit_backoff.wait_before_request()
+                    response = await client.post(
+                        f"{self.BASE_URL}/exchange/v1/derivatives/futures/positions",
+                        json=payload,
+                        headers={
+                            "X-AUTH-APIKEY": self.api_key,
+                            "X-AUTH-SIGNATURE": signature,
+                        },
+                    )
+                    await self.rate_limit_backoff.handle_response(response, max_retries=3)
+                except (httpx.HTTPError, OSError, RuntimeError):
+                    self._connection_state = ConnectionState.DISCONNECTED
+                    raise
+                data = response.json()
+                if isinstance(data, dict):
+                    rows = data.get("positions")
+                    if not isinstance(rows, list):
+                        raise RuntimeError("CoinDCX position request failed")
+                elif isinstance(data, list):
+                    rows = data
+                else:
+                    raise ValueError("CoinDCX returned an invalid positions response")
+
+                fingerprint = hashlib.sha256(
+                    json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                if rows and fingerprint in seen_pages:
+                    raise RuntimeError("CoinDCX repeated a positions page; refusing a partial snapshot")
+                if rows:
+                    seen_pages.add(fingerprint)
+                    positions.extend(rows)
+                if len(rows) < self.POSITION_PAGE_SIZE:
+                    return positions
+
+        raise RuntimeError(
+            f"CoinDCX positions exceeded the {self.MAX_POSITION_PAGES}-page safety limit"
+        )
 
     async def get_balance(self) -> dict[str, Any]:
         """Get CoinDCX wallet balances (both spot and futures)."""
         if not self.api_key or not self.api_secret:
             raise RuntimeError("CoinDCX credentials are incomplete")
-        await self.ensure_connected()
+        if not await self.ensure_connected():
+            raise RuntimeError("CoinDCX reconnect failed; balance not requested")
         
         # 1. Get Spot + INR balances from /exchange/v1/users/balances
         spot_balance = 0.0
@@ -312,6 +389,7 @@ class CoinDCXAdapter(BrokerAdapter):
         signature = self._signature(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
             try:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/users/balances",
                     json=payload,
@@ -320,7 +398,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-                response.raise_for_status()
+                await self.rate_limit_backoff.handle_response(response, max_retries=3)
                 data = response.json()
                 
                 if isinstance(data, dict):
@@ -338,7 +416,7 @@ class CoinDCXAdapter(BrokerAdapter):
                                 spot_balance += total
                             elif currency == "INR":
                                 inr_balance += total
-            except (httpx.HTTPError, OSError) as exc:
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
                 spot_error = str(exc)
         
         # 2. Get Futures wallet balance from /exchange/v1/derivatives/futures/wallets
@@ -348,6 +426,7 @@ class CoinDCXAdapter(BrokerAdapter):
         signature = self._signature(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
             try:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/derivatives/futures/wallets",
                     json=payload,
@@ -356,7 +435,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-                response.raise_for_status()
+                await self.rate_limit_backoff.handle_response(response, max_retries=3)
                 futures_data = response.json()
                 
                 if isinstance(futures_data, dict):
@@ -371,7 +450,7 @@ class CoinDCXAdapter(BrokerAdapter):
                             total = available + locked
                             if currency == "USDT":
                                 futures_balance += total
-            except (httpx.HTTPError, OSError) as exc:
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
                 futures_error = str(exc)
         
         result = {

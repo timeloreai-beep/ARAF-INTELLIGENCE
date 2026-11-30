@@ -12,6 +12,7 @@ def advance_paper_position(
     market_price: float,
     *,
     now: datetime | None = None,
+    forced_exit_reason: str | None = None,
 ) -> dict[str, Any]:
     numeric = (
         market_price,
@@ -49,13 +50,22 @@ def advance_paper_position(
     updated["favorable_price"] = favorable
     updated["stop_loss"] = stop
     updated["updated_at"] = now or datetime.now(timezone.utc)
-    if stop_hit or target_hit:
+    if stop_hit or target_hit or forced_exit_reason:
+        exit_reason = (
+            "TRAILING_STOP_LOSS" if stop_hit and stop != numeric[3]
+            else "STOP_LOSS" if stop_hit
+            else "TAKE_PROFIT_TARGET" if target_hit
+            else forced_exit_reason
+        )
         pnl = direction * (market_price - numeric[1]) * numeric[2]
+        if not math.isfinite(pnl) or abs(pnl) > 1e12:
+            raise ValueError("Paper position PNL calculation produced invalid value")
         updated.update({
             "status": "CLOSED",
             "exit_price": market_price,
             "realized_pnl": pnl,
             "closed_at": now or datetime.now(timezone.utc),
+            "exit_reason": exit_reason,
         })
     return updated
 
@@ -80,6 +90,8 @@ def close_paper_position_manually(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     pnl = (market_price - entry) * quantity * (1 if side == "BUY" else -1)
+    if not math.isfinite(pnl) or abs(pnl) > 1e12:
+        raise ValueError("Paper position manual PNL calculation produced invalid value")
     updated = dict(position)
     updated.update({
         "status": "CLOSED",

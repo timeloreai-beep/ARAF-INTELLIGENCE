@@ -1,4 +1,7 @@
 import asyncio
+from datetime import datetime, timezone
+
+import pytest
 
 from backend.app.services import scanner as scanner_module
 from backend.app.services.scanner import UniverseScanner
@@ -23,7 +26,7 @@ def test_crypto_scanner_returns_highest_turnover_usdt_pairs(monkeypatch):
             return None
 
         async def json(self):
-            return rows
+            return list(reversed(rows))
 
     class ClientSession:
         async def __aenter__(self):
@@ -140,3 +143,101 @@ def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monk
     assert "api.binance.com" in calls[0]
     assert "api.coingecko.com" in calls[1]
     assert "api.coinpaprika.com" in calls[2]
+
+
+def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypatch):
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    calls = []
+    bucket = (now_ms // 300_000) * 300_000 - 300_000
+    rows = [
+        {
+            "time": bucket + minute * 60_000,
+            "open": 100 + minute,
+            "high": 105 + minute,
+            "low": 99 + minute,
+            "close": 104 + minute,
+            "volume": minute + 1,
+        }
+        for minute in range(5)
+    ]
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return rows
+
+    class ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def get(self, url, **kwargs):
+            calls.append((url, kwargs["params"]))
+            return Response()
+
+    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+
+    candles = asyncio.run(
+        UniverseScanner().get_crypto_closed_candles(
+            "B-BTC_USDT",
+            interval="5m",
+            limit=20,
+        )
+    )
+
+    assert len(candles) == 1
+    assert candles[0]["time"] == bucket
+    assert candles[0]["open"] == 100
+    assert candles[0]["high"] == 109
+    assert candles[0]["low"] == 99
+    assert candles[0]["close"] == 108
+    assert candles[0]["volume"] == 15
+    assert candles[0]["is_closed"] is True
+    url, params = calls[0]
+    assert url == "https://public.coindcx.com/market_data/candles"
+    assert params["pair"] == "B-BTC_USDT"
+    assert params["interval"] == "1m"
+    assert params["startTime"] % 300_000 == 0
+    assert 20 * 300_000 <= params["endTime"] - params["startTime"] < 21 * 300_000
+
+
+def test_crypto_closed_candles_reject_malformed_provider_rows(monkeypatch):
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return [{"time": 1_700_000_000_000, "open": 100}]
+
+    class ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+
+    with pytest.raises(ValueError, match="invalid candle row"):
+        asyncio.run(
+            UniverseScanner().get_crypto_closed_candles("BTCUSDT", interval="1m")
+        )

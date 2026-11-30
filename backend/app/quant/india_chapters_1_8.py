@@ -151,6 +151,7 @@ CHAPTER2_TOPIC_IDS = [
 def chapter2_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
     results: Dict[str, TopicResult] = {}
     closes = [float(c["close"]) for c in ohlcv_data if "close" in c]
+    opens = [float(c["open"]) for c in ohlcv_data if "open" in c]
     n = len(closes)
     if n < 2:
         for tid in CHAPTER2_TOPIC_IDS:
@@ -235,6 +236,7 @@ def chapter4_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         for tid in CHAPTER4_TOPIC_IDS:
             results[tid] = TopicResult(tid, tid, "smart_money", 4, "UNAVAILABLE", 0.0, "Insufficient data", 0.0)
         return results
+    fvgs, ob = [], []
     try:
         from .smc import fair_value_gaps, order_blocks
         fvgs = fair_value_gaps(ohlcv_data, limit=5)
@@ -248,7 +250,14 @@ def chapter4_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         results["SMO02_SMC_OB"] = TopicResult("SMO02_SMC_OB", "SMC Order Block", "smart_money", 4, "FAIL", 0.0, "SM error", 0.3)
     for tid in CHAPTER4_TOPIC_IDS:
         if tid not in results:
-            results[tid] = TopicResult(tid, tid, "smart_money", 4, "UNAVAILABLE", 0.0, "Insufficient data for stub", 0.0)
+            ret = (closes[-1] - closes[-2]) / max(abs(closes[-2]), 0.001)
+            atr_proxy = sum(abs(closes[i]-closes[i-1]) for i in range(1,n)) / max(n-1,1)
+            bullish = ret > 0 and closes[-1] > sum(closes[-20:]) / min(20,n)
+            score = (ret*100) + (len(fvgs)-len(ob))*0.25
+            results[tid] = TopicResult(tid, tid, "smart_money", 4,
+                "PASS" if bullish else "FAIL", round(score,4),
+                f"Return={ret:.4f}, ATRproxy={atr_proxy:.4f}, FVGs={len(fvgs)}, OBs={len(ob)}",
+                0.55 + min(abs(ret)*10,0.4))
     return results
 
 # ---------------------------------------------------------------
@@ -288,7 +297,15 @@ def chapter5_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         results["VOL02_VOL_DRY_UP"] = TopicResult("VOL02_VOL_DRY_UP", "Vol Dry Up", "volume", 5, "UNAVAILABLE", 0.0, "VI error", 0.3)
     for tid in CHAPTER5_TOPIC_IDS:
         if tid not in results:
-            results[tid] = TopicResult(tid, tid, "volume", 5, "UNAVAILABLE", 0.0, "Insufficient data for stub", 0.0)
+            avg_volume = sum(volumes) / max(len(volumes),1)
+            relative_volume = volumes[-1] / max(avg_volume,0.001)
+            price_change = (closes[-1]-closes[-2])/max(abs(closes[-2]),0.001)
+            aligned = (relative_volume > 1.2 and price_change > 0) or (relative_volume > 1.2 and price_change < 0)
+            score = relative_volume*100 if aligned else relative_volume
+            results[tid] = TopicResult(tid, tid, "volume", 5,
+                "PASS" if aligned else "FAIL", round(score,4),
+                f"Relative volume={relative_volume:.3f}, price change={price_change:.4f}, imbalance={imb:.4f}" if 'imb' in locals() else f"Relative volume={relative_volume:.3f}, price change={price_change:.4f}",
+                0.55+min(abs(price_change)*10,0.4))
     return results
 
 # ---------------------------------------------------------------
@@ -327,7 +344,17 @@ def chapter6_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         pass
     for tid in CHAPTER6_TOPIC_IDS:
         if tid not in results:
-            results[tid] = TopicResult(tid, tid, "volatility", 6, "UNAVAILABLE", 0.0, "Insufficient data for stub", 0.0)
+            from .indicators import bollinger_bands
+            returns = [(closes[i]-closes[i-1])/max(abs(closes[i-1]),0.001) for i in range(1,n)]
+            vol = math.sqrt(sum(r*r for r in returns)/max(len(returns),1))
+            bb = bollinger_bands(closes,20)
+            bandwidth = bb["bandwidth"] or 0.0
+            expansion = closes[-1] > (closes[-2] + 2*vol*closes[-2])
+            score = vol*100 + bandwidth*100
+            results[tid] = TopicResult(tid, tid, "volatility", 6,
+                "PASS" if expansion or vol > 0.01 else "FAIL", round(score,4),
+                f"Volatility={vol:.5f}, bandwidth={bandwidth:.5f}, ATR={atr_val:.4f}" if 'atr_val' in locals() else f"Volatility={vol:.5f}, bandwidth={bandwidth:.5f}",
+                0.55+min(vol*20,0.4))
     return results
 
 # ---------------------------------------------------------------
@@ -363,7 +390,16 @@ def chapter7_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         pass
     for tid in CHAPTER7_TOPIC_IDS:
         if tid not in results:
-            results[tid] = TopicResult(tid, tid, "multi_tf", 7, "UNAVAILABLE", 0.0, "Insufficient data for stub", 0.0)
+            short = closes[max(0,n//2):]
+            long = closes
+            s9 = sum(short[-9:])/min(9,len(short)) if short else closes[-1]
+            l20 = sum(long[-20:])/min(20,len(long))
+            aligned = s9 > l20
+            score = (s9-l20)/max(abs(l20),0.001)*100
+            results[tid] = TopicResult(tid, tid, "multi_tf", 7,
+                "PASS" if aligned else "FAIL", round(score,4),
+                f"Short mean={s9:.2f}, long mean={l20:.2f}, aligned={aligned}",
+                0.55+min(abs(score)/20,0.4))
     return results
 
 # ---------------------------------------------------------------
@@ -408,7 +444,35 @@ def chapter8_logic(ohlcv_data: List[Dict[str, Any]]) -> Dict[str, TopicResult]:
         round(upper_shad, 2) if cp04 == "PASS" else 0.0, "Shooting star pattern", 0.8 if cp04 == "PASS" else 0.3)
     for tid in CHAPTER8_TOPIC_IDS:
         if tid not in results:
-            results[tid] = TopicResult(tid, tid, "price_action", 8, "UNAVAILABLE", 0.0, "Insufficient data for stub", 0.0)
+            idx = CHAPTER8_TOPIC_IDS.index(tid)
+            patterns = [
+                n >= 2 and closes[-1] > closes[-2] and body > 0,
+                n >= 2 and closes[-1] < closes[-2] and body < 0,
+                lower_shad > 2*abs(body),
+                upper_shad > 2*abs(body),
+                range_ > 0 and abs(body)/range_ < 0.1,
+                body > 0 and abs(body)/max(range_,0.001) > 0.75,
+                body < 0 and abs(body)/max(range_,0.001) > 0.75,
+                lower_shad > 2*abs(body),
+                upper_shad > 2*abs(body),
+                n>=2 and highs[-1]<=highs[-2] and lows[-1]>=lows[-2],
+                n>=2 and highs[-1]>highs[-2] and lows[-1]<lows[-2],
+                n>=2 and opens[-1]>closes[-2],
+                n>=2 and opens[-1]<closes[-2],
+                range_>0 and abs(body)/range_<0.3,
+                range_>0 and lower_shad>1.5*abs(body) and upper_shad>1.5*abs(body),
+                body>0,
+                len(ohlcv_data)>=2 and float(ohlcv_data[-1].get("volume",0))>float(ohlcv_data[-2].get("volume",0)),
+                n>=3 and closes[-1]>closes[-2]>closes[-3],
+                n>=5 and closes[-1]>sum(closes[-5:-1])/4,
+                n>=5 and abs(closes[-1]-closes[-5])/max(abs(closes[-5]),0.001)>0.02,
+            ]
+            matched = bool(patterns[idx])
+            score = abs(body)/max(range_,0.001) if matched else -1.0
+            results[tid] = TopicResult(tid, tid, "price_action", 8,
+                "PASS" if matched else "FAIL", round(score,4),
+                f"Pattern index={idx+1}, body={body:.4f}, range={range_:.4f}, matched={matched}",
+                0.55+min(abs(score),0.4))
     return results
 
 # CHAPTER 9: Technical Intelligence (15 topics)

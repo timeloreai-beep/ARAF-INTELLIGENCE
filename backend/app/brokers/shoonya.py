@@ -24,6 +24,7 @@ from ..config import get_settings
 from ..integrations.redis import RedisCache
 from ..security import decrypt_broker_session, encrypt_broker_session
 from .base import BrokerAdapter, BrokerOrderResult, BrokerQuote
+from .rate_limit import BrokerRateLimitBackoff
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ class ShoonyaAdapter(BrokerAdapter):
         self._last_conflict_time: float | None = None
         self._login_lock = asyncio.Lock()
         self._session_invalidated = False
+        self.rate_limit_backoff = BrokerRateLimitBackoff("Shoonya")
 
     def _totp(self) -> str:
         if not self.totp_secret:
@@ -194,12 +196,13 @@ class ShoonyaAdapter(BrokerAdapter):
             "source": "API",
         }
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+            await self.rate_limit_backoff.wait_before_request()
             response = await client.post(
                 f"{self.BASE_URL}/QuickAuth",
                 data={"jData": json.dumps(payload)},
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
-        response.raise_for_status()
+        await self.rate_limit_backoff.handle_response(response, max_retries=3)
         data = response.json()
         if not isinstance(data, dict):
             raise RuntimeError("Shoonya returned an invalid authentication response")
@@ -311,8 +314,9 @@ class ShoonyaAdapter(BrokerAdapter):
             if not refresh and cached and time.monotonic() - cached[0] < 900:
                 return [dict(row) for row in cached[1]]
             async with httpx.AsyncClient(timeout=20, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(url)
-            response.raise_for_status()
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
             payload = response.content
             if not payload or len(payload) > 25 * 1024 * 1024:
                 raise RuntimeError("Shoonya option master has an invalid size")
@@ -454,9 +458,12 @@ class ShoonyaAdapter(BrokerAdapter):
     async def place_order(self, **kwargs: Any) -> BrokerOrderResult:
         if not self.session_token or self._session_invalidated:
             if self._session_invalidated:
-                await self.smart_reconnect()
+                if not await self.smart_reconnect():
+                    raise RuntimeError("Shoonya reconnect failed; order not submitted")
             else:
-                await self.login()
+                login = await self.login()
+                if not self.session_token or str(login.get("stat", "")).lower() != "ok":
+                    raise RuntimeError("Shoonya login failed; order not submitted")
         jdata = {
             "uid": self.user_id,
             "actid": self.user_id,
@@ -469,7 +476,11 @@ class ShoonyaAdapter(BrokerAdapter):
             "prctyp": "MKT",
             "ret": "DAY",
         }
-        data = await self._session_post("PlaceOrder", json.dumps(jdata))
+        data = await self._session_post(
+            "PlaceOrder",
+            json.dumps(jdata),
+            retry_session_conflict=False,
+        )
         accepted = data.get("stat") == "Ok"
         return BrokerOrderResult(
             accepted=accepted,
@@ -525,16 +536,18 @@ class ShoonyaAdapter(BrokerAdapter):
         payload: str,
         *,
         timeout: float = 12,
+        retry_session_conflict: bool = True,
     ) -> Any:
         for attempt in range(3):
             if not self.session_token:
                 await self.login()
             async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
+                await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/{endpoint}",
                     data={"jData": payload, "jKey": self.session_token or ""},
                 )
-            response.raise_for_status()
+            await self.rate_limit_backoff.handle_response(response, max_retries=3)
             data = response.json()
             message = str(data.get("emsg", "")).lower() if isinstance(data, dict) else ""
             if (
@@ -544,6 +557,10 @@ class ShoonyaAdapter(BrokerAdapter):
             ):
                 logger.warning("Shoonya session conflict detected on %s: %s", endpoint, message)
                 self._set_conflict_detected()
+                if not retry_session_conflict:
+                    raise RuntimeError(
+                        "Shoonya order status is uncertain; reconcile the broker orderbook before retrying"
+                    )
                 if await self.smart_reconnect():
                     continue
                 raise RuntimeError("Shoonya smart reconnect failed after max attempts")

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import logging
 import math
 import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Literal
 
 import httpx
@@ -171,6 +173,73 @@ async def _persist_positions(
     return persistence
 
 
+async def _coindcx_adapter(request: Request, subject: str) -> CoinDCXAdapter:
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="CoinDCX credential vault unavailable")
+    try:
+        vault = await database.get_broker_vault(subject, "COINDCX")
+    except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+        logger.exception("Could not load CoinDCX credentials from the user vault")
+        raise HTTPException(status_code=503, detail="CoinDCX credential vault unavailable") from exc
+    if not vault:
+        raise HTTPException(status_code=404, detail="CoinDCX credentials are not configured")
+    try:
+        credentials = ast.literal_eval(decrypt_broker_session(vault.encrypted_payload))
+    except (SyntaxError, ValueError, RuntimeError) as exc:
+        logger.warning("Stored CoinDCX credentials could not be decrypted")
+        raise HTTPException(status_code=503, detail="Stored CoinDCX credentials are invalid") from exc
+    if not isinstance(credentials, dict):
+        raise HTTPException(status_code=503, detail="Stored CoinDCX credentials are invalid")
+    api_key = credentials.get("coindcxKey")
+    api_secret = credentials.get("coindcxSecret")
+    if not isinstance(api_key, str) or not api_key or not isinstance(api_secret, str) or not api_secret:
+        raise HTTPException(status_code=503, detail="Stored CoinDCX credentials are incomplete")
+
+    adapters = getattr(request.app.state, "coindcx_adapters", None)
+    if adapters is None:
+        adapters = {}
+        request.app.state.coindcx_adapters = adapters
+    adapter = adapters.get(subject)
+    if adapter and adapter.api_key == api_key and adapter.api_secret == api_secret:
+        return adapter
+    if adapter:
+        await adapter.stop_watchdog()
+
+    app = request.app
+
+    async def sync_after_reconnect(reconnected_adapter: CoinDCXAdapter) -> None:
+        try:
+            rows = await reconnected_adapter.get_positions()
+            persistence = await _persist_positions(
+                SimpleNamespace(app=app),
+                subject,
+                "COINDCX",
+                rows,
+            )
+        except (
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OSError,
+            TimeoutError,
+            SQLAlchemyError,
+            httpx.HTTPError,
+        ) as exc:
+            raise RuntimeError("CoinDCX reconnected, but position synchronization failed") from exc
+        if persistence.get("postgres", {}).get("health") != "healthy":
+            raise RuntimeError("CoinDCX reconnected, but position synchronization was incomplete")
+
+    adapter = CoinDCXAdapter(
+        api_key=api_key,
+        api_secret=api_secret,
+        on_reconnect=sync_after_reconnect,
+    )
+    adapters[subject] = adapter
+    return adapter
+
+
 async def _cached_quote(request: Request, key: str) -> dict | None:
     redis = request.app.state.redis
     if not redis.enabled:
@@ -322,6 +391,11 @@ async def delete_broker_vault(
     status = await database.delete_broker_vault(subject, broker)
     if not status.primary_applied and not status.backup_applied:
         raise HTTPException(status_code=503, detail="Failed to delete broker vault")
+    if broker == "COINDCX":
+        adapters = getattr(request.app.state, "coindcx_adapters", None)
+        adapter = adapters.pop(subject, None) if adapters is not None else None
+        if adapter:
+            await adapter.stop_watchdog()
     return {"success": True, "broker": broker}
 
 
@@ -513,18 +587,41 @@ async def login_coindcx(
 ) -> dict:
     await _require_approved_broker_user(request, subject)
     try:
-        result = await CoinDCXAdapter().login()
+        adapter = await _coindcx_adapter(request, subject)
+        result = await adapter.login()
+        persistence = await _persist_positions(
+            request,
+            subject,
+            "COINDCX",
+            result["positions"],
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
         logger.warning("CoinDCX login probe failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="CoinDCX authentication probe failed") from exc
+    except (SQLAlchemyError, OSError, TimeoutError) as exc:
+        logger.exception("CoinDCX position snapshot could not be persisted")
+        raise HTTPException(status_code=503, detail="CoinDCX position synchronization failed") from exc
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="CoinDCX returned an invalid authentication response") from exc
+    position_sync_success = persistence.get("postgres", {}).get("health") == "healthy"
+    if not position_sync_success:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "CoinDCX linked, but the position snapshot was not fully synchronized",
+                "persistence": persistence,
+            },
+        )
     return {
         "success": True,
         "linked": result["linked"],
         "positionsCount": result["positions_count"],
+        "positions": [_normalize_position(row, "COINDCX") for row in result["positions"]],
+        "positionsSynced": position_sync_success,
+        "positionSyncStatus": "succeeded" if position_sync_success else "degraded",
+        "persistence": persistence,
     }
 
 
@@ -595,7 +692,8 @@ async def test_coindcx_quote(
         }
 
     try:
-        quote = await CoinDCXAdapter().get_quote(normalized)
+        adapter = await _coindcx_adapter(request, subject)
+        quote = await adapter.get_quote(normalized)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -643,7 +741,8 @@ async def test_coindcx_positions(
     subject: str = Depends(current_subject),
 ) -> dict:
     try:
-        rows = await CoinDCXAdapter().get_positions()
+        adapter = await _coindcx_adapter(request, subject)
+        rows = await adapter.get_positions()
         positions = [_normalize_position(row, "COINDCX") for row in rows]
         persistence = await _persist_positions(request, subject, "COINDCX", rows)
     except RuntimeError as exc:
@@ -708,7 +807,7 @@ async def get_coindcx_balance(
 ) -> dict:
     await _require_approved_broker_user(request, subject)
     try:
-        adapter = CoinDCXAdapter()
+        adapter = await _coindcx_adapter(request, subject)
         balance = await adapter.get_balance()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

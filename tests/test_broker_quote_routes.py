@@ -1,3 +1,7 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -58,7 +62,10 @@ def test_coindcx_quote_endpoint_is_authenticated_and_read_only(monkeypatch):
     async def quote(self, symbol: str, exchange: str = "COINDCX"):
         return BrokerQuote("B-BTC_USDT", "COINDCX", 65000, 65000, 65000, source="COINDCX")
 
-    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_quote", quote)
+    async def adapter(_request, _subject):
+        return SimpleNamespace(get_quote=lambda symbol: quote(None, symbol))
+
+    monkeypatch.setattr(brokers, "_coindcx_adapter", adapter)
 
     with _client() as client:
         response = client.post(
@@ -82,7 +89,10 @@ def test_coindcx_positions_are_read_only_and_normalized(monkeypatch):
             }
         ]
 
-    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_positions", positions)
+    async def adapter(_request, _subject):
+        return SimpleNamespace(get_positions=lambda: positions(None))
+
+    monkeypatch.setattr(brokers, "_coindcx_adapter", adapter)
 
     with _client() as client:
         response = client.get("/brokers/test/coindcx/positions")
@@ -93,6 +103,196 @@ def test_coindcx_positions_are_read_only_and_normalized(monkeypatch):
     assert data["positions"][0]["side"] == "SHORT"
     assert data["positions"][0]["quantity"] == 0.25
     assert data["positions"][0]["exchange"] == "COINDCX"
+
+
+def test_coindcx_login_persists_the_position_snapshot(monkeypatch):
+    rows = [{"pair": "B-BTC_USDT", "active_pos": "0.25"}]
+
+    async def approved(*_args):
+        return None
+
+    async def login(self):
+        return {
+            "linked": True,
+            "positions_count": len(rows),
+            "positions": rows,
+        }
+
+    async def persist(_request, _subject, broker, positions):
+        assert broker == "COINDCX"
+        assert positions == rows
+        return {"postgres": {"health": "healthy"}}
+
+    async def adapter(_request, _subject):
+        return SimpleNamespace(login=lambda: login(None))
+
+    monkeypatch.setattr(brokers, "_require_approved_broker_user", approved)
+    monkeypatch.setattr(brokers, "_coindcx_adapter", adapter)
+    monkeypatch.setattr(brokers, "_persist_positions", persist)
+
+    with _client() as client:
+        response = client.post("/brokers/coindcx/login")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["positionsSynced"] is True
+    assert data["positions"][0]["side"] == "LONG"
+    assert data["positions"][0]["quantity"] == 0.25
+
+
+def test_coindcx_login_fails_when_position_snapshot_is_not_synced(monkeypatch):
+    async def approved(*_args):
+        return None
+
+    async def login(self):
+        return {"linked": True, "positions_count": 0, "positions": []}
+
+    async def persist(*_args):
+        return {"postgres": {"health": "offline"}}
+
+    async def adapter(_request, _subject):
+        return SimpleNamespace(login=lambda: login(None))
+
+    monkeypatch.setattr(brokers, "_require_approved_broker_user", approved)
+    monkeypatch.setattr(brokers, "_coindcx_adapter", adapter)
+    monkeypatch.setattr(brokers, "_persist_positions", persist)
+
+    with _client() as client:
+        response = client.post("/brokers/coindcx/login")
+
+    assert response.status_code == 503
+    assert "not fully synchronized" in response.json()["detail"]["message"]
+
+
+def test_failed_coindcx_position_snapshot_does_not_persist_stale_state(monkeypatch):
+    async def fail_snapshot():
+        raise RuntimeError("CoinDCX snapshot unavailable")
+
+    async def adapter(_request, _subject):
+        return SimpleNamespace(get_positions=fail_snapshot)
+
+    persist = AsyncMock()
+    monkeypatch.setattr(brokers, "_coindcx_adapter", adapter)
+    monkeypatch.setattr(brokers, "_persist_positions", persist)
+
+    with _client() as client:
+        response = client.get("/brokers/test/coindcx/positions")
+
+    assert response.status_code == 503
+    persist.assert_not_awaited()
+
+
+def test_vault_credentials_are_used_and_auto_reconnect_syncs_positions(monkeypatch):
+    rows = [{"pair": "B-BTC_USDT", "active_pos": "0.25"}]
+
+    class Database:
+        enabled = True
+
+        async def get_broker_vault(self, _subject, _broker):
+            return SimpleNamespace(encrypted_payload="encrypted")
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(database=Database(), coindcx_adapters={})
+    )
+    request = SimpleNamespace(app=app)
+    monkeypatch.setattr(
+        brokers,
+        "decrypt_broker_session",
+        lambda _value: "{'coindcxKey': 'vault-key', 'coindcxSecret': 'vault-secret'}",
+    )
+    persist = AsyncMock(return_value={"postgres": {"health": "healthy"}})
+    monkeypatch.setattr(brokers, "_persist_positions", persist)
+
+    adapter = asyncio.run(brokers._coindcx_adapter(request, "user-1"))
+    adapter._test_connectivity = AsyncMock(return_value=True)
+    adapter._authenticated_request = AsyncMock(return_value=True)
+    adapter.get_positions = AsyncMock(return_value=rows)
+
+    assert adapter.api_key == "vault-key"
+    assert adapter.api_secret == "vault-secret"
+    assert asyncio.run(adapter.smart_reconnect()) is True
+    persist.assert_awaited_once()
+    assert persist.await_args.args[1:] == ("user-1", "COINDCX", rows)
+    assert adapter.connection_state.name == "CONNECTED"
+
+
+def test_coindcx_adapter_rotation_stops_the_previous_watchdog(monkeypatch):
+    class Database:
+        enabled = True
+
+        async def get_broker_vault(self, _subject, _broker):
+            return SimpleNamespace(encrypted_payload="encrypted")
+
+    old_adapter = brokers.CoinDCXAdapter(api_key="old-key", api_secret="old-secret")
+    old_adapter.stop_watchdog = AsyncMock()
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                database=Database(),
+                coindcx_adapters={"user-1": old_adapter},
+            )
+        )
+    )
+    monkeypatch.setattr(
+        brokers,
+        "decrypt_broker_session",
+        lambda _value: "{'coindcxKey': 'new-key', 'coindcxSecret': 'new-secret'}",
+    )
+
+    adapter = asyncio.run(brokers._coindcx_adapter(request, "user-1"))
+
+    old_adapter.stop_watchdog.assert_awaited_once()
+    assert adapter is not old_adapter
+    assert adapter.api_key == "new-key"
+
+
+def test_coindcx_vault_unlink_stops_and_removes_cached_adapter(monkeypatch):
+    class Database:
+        enabled = True
+
+        async def delete_broker_vault(self, _subject, _broker):
+            return SimpleNamespace(primary_applied=True, backup_applied=True)
+
+    adapter = SimpleNamespace(stop_watchdog=AsyncMock())
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                database=Database(),
+                coindcx_adapters={"user-1": adapter},
+            )
+        )
+    )
+    monkeypatch.setattr(brokers, "_require_approved_broker_user", AsyncMock())
+
+    response = asyncio.run(
+        brokers.delete_broker_vault(request, subject="user-1", broker="COINDCX")
+    )
+
+    assert response["success"] is True
+    adapter.stop_watchdog.assert_awaited_once()
+    assert request.app.state.coindcx_adapters == {}
+
+
+def test_coindcx_reconnect_remains_disconnected_when_position_sync_fails():
+    async def fail_sync(_adapter):
+        raise RuntimeError("position snapshot persistence failed")
+
+    adapter = brokers.CoinDCXAdapter(
+        api_key="key",
+        api_secret="secret",
+        on_reconnect=fail_sync,
+    )
+    adapter._test_connectivity = AsyncMock(return_value=True)
+    adapter._authenticated_request = AsyncMock(return_value=True)
+
+    try:
+        asyncio.run(adapter.smart_reconnect())
+    except RuntimeError as exc:
+        assert "position snapshot persistence failed" in str(exc)
+    else:
+        raise AssertionError("reconnect must fail when position reconciliation fails")
+
+    assert adapter.connection_state.name == "DISCONNECTED"
 
 
 def test_quote_endpoints_reject_unauthenticated_requests():

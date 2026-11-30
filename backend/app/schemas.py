@@ -95,6 +95,15 @@ class OrderRequest(BaseModel):
     volume_green: bool = False
 
 
+class FastExitRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=50)
+    exchange: Literal["NSE", "BSE", "NFO", "BFO", "COINDCX"]
+    side: Literal["BUY", "SELL"]
+    qty: float = Field(gt=0, allow_inf_nan=False)
+    mode: Literal["PAPER", "LIVE"]
+    position_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class GreeksRequest(BaseModel):
     spot: float = Field(gt=0)
     strike: float = Field(gt=0)

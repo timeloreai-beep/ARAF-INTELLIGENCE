@@ -1,7 +1,7 @@
 from collections import deque
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ..dependencies import current_subject
@@ -58,6 +58,20 @@ async def evaluate_engines(
 async def read_engine_replay(subject: str = Depends(current_subject)) -> dict:
     entries = [item["snapshot"] for item in _replay_journal if item["subject"] == subject]
     return {"success": True, "count": len(entries), "replay_journal": entries}
+
+
+@router.get("/masters/positions")
+async def read_master_position_audits(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    verdicts = getattr(request.app.state, "master_auditor_verdicts", {})
+    audits = [
+        verdict
+        for verdict in verdicts.values()
+        if verdict.get("user_id") == subject
+    ]
+    return {"success": True, "audits": audits}
 
 
 @router.get("/replay/export")

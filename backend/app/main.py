@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -36,7 +38,6 @@ from .routers import (
     risk,
     scanner,
     ai_guardian,
-    ai_swarm,
     ipo,
 )
 from .dependencies import risk_guardian
@@ -44,10 +45,10 @@ from .services.news import NewsEngine
 from .services.telegram_payments import telegram_callback_worker
 from .services.telegram_bot import get_telegram_bot_service, _telegram_bot_service
 from .services.automation import OpportunityHub
-from .services.ai_swarm import get_ai_swarm_service
 from .services.price_feeds import get_price_feed_manager
 from .services.scheduler import is_india_market_open, seconds_until_shoonya_login
 from .services.scanner import UniverseScanner
+from .services.master_auditors import evaluate_market_masters, reversal_exit_verdict
 from .services.risk_persistence import load_risk_state, persist_risk_state
 from .services.intraday_exit import _intraday_exit_worker
 from .services.paper_lifecycle import advance_paper_position
@@ -78,14 +79,62 @@ async def _news_poll_worker(engine: NewsEngine) -> None:
         await asyncio.sleep(30)
 
 
+async def _load_master_auditor_evaluation(app: FastAPI, position, shoonya: ShoonyaAdapter) -> tuple[dict, str]:
+    market = "CRYPTO" if position.exchange == "COINDCX" else "INDIA"
+    cache_key = (market, position.symbol.upper(), position.exchange, position.broker_token or "")
+    cache = app.state.master_auditor_cache
+    cached = cache.get(cache_key)
+    if cached and time.monotonic() - cached["cached_at"] < 15:
+        return cached["evaluation"], cached["source"]
+
+    if market == "CRYPTO":
+        symbol = position.symbol.upper().replace("B-", "").replace("_", "").replace("-", "")
+        candles = await app.state.universe_scanner.get_crypto_closed_candles(
+            symbol,
+            interval="5m",
+            limit=120,
+        )
+        source = "COINDCX_CLOSED_CANDLES"
+    else:
+        if not position.broker_token:
+            raise RuntimeError("Indian position has no instrument token for master audit")
+        candles = await shoonya.get_historical_candles(
+            position.exchange,
+            position.broker_token,
+            interval="1m",
+            limit=120,
+        )
+        source = "SHOONYA_CLOSED_CANDLES"
+    if len(candles) < 30:
+        raise RuntimeError("Insufficient closed candles for master audit")
+
+    evaluation = evaluate_market_masters(market, candles)
+    cache[cache_key] = {
+        "cached_at": time.monotonic(),
+        "evaluation": evaluation,
+        "source": source,
+    }
+    if len(cache) > 2000:
+        oldest_key = min(cache, key=lambda key: cache[key]["cached_at"])
+        cache.pop(oldest_key, None)
+    return evaluation, source
+
+
 async def _paper_position_worker(app: FastAPI) -> None:
     database = app.state.database
     shoonya = ShoonyaAdapter(redis=app.state.redis)
+    coindcx = CoinDCXAdapter()
+    app.state.master_auditor_cache = getattr(app.state, "master_auditor_cache", {})
+    app.state.master_auditor_verdicts = getattr(app.state, "master_auditor_verdicts", {})
     request = SimpleNamespace(app=app)
     while True:
         lifecycle_ready = True
         try:
             positions = await database.list_open_paper_positions()
+            active_position_ids = {position.id for position in positions}
+            for position_id in tuple(app.state.master_auditor_verdicts):
+                if position_id not in active_position_ids:
+                    app.state.master_auditor_verdicts.pop(position_id, None)
         except RuntimeError:
             logger.exception("Paper-position persistence is unavailable")
             lifecycle_ready = False
@@ -94,7 +143,7 @@ async def _paper_position_worker(app: FastAPI) -> None:
         for position in positions:
             try:
                 if position.exchange == "COINDCX":
-                    quote = await CoinDCXAdapter().get_quote(position.symbol)
+                    quote = await coindcx.get_quote(position.symbol)
                 else:
                     if not position.broker_token:
                         raise RuntimeError("Paper position has no Shoonya instrument token")
@@ -136,6 +185,56 @@ async def _paper_position_worker(app: FastAPI) -> None:
                         "pnl_fx_to_inr": float(latest.pnl_fx_to_inr or 1),
                     }
                     updated = advance_paper_position(current, float(quote.price))
+                    if updated["status"] == "OPEN":
+                        try:
+                            evaluation, audit_source = await _load_master_auditor_evaluation(
+                                app, latest, shoonya
+                            )
+                            reversal = reversal_exit_verdict(latest.side, evaluation)
+                            app.state.master_auditor_verdicts[latest.id] = {
+                                "position_id": latest.id,
+                                "user_id": latest.user_id,
+                                "symbol": latest.symbol,
+                                "market": evaluation["market"],
+                                "source": audit_source,
+                                "auditors": evaluation["auditors"],
+                                "verdict": reversal["verdict"],
+                                "reason": reversal["reason"],
+                                "triggered_by": reversal["triggered_by"],
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            if reversal["verdict"] == "EXIT":
+                                updated = advance_paper_position(
+                                    current,
+                                    float(quote.price),
+                                    forced_exit_reason=reversal["reason"],
+                                )
+                        except (
+                            RuntimeError,
+                            ValueError,
+                            KeyError,
+                            TypeError,
+                            IndexError,
+                            OSError,
+                            httpx.HTTPError,
+                            aiohttp.ClientError,
+                            asyncio.TimeoutError,
+                        ):
+                            logger.exception(
+                                "Master auditor evaluation unavailable for %s",
+                                position.symbol,
+                            )
+                            app.state.master_auditor_verdicts[position.id] = {
+                                "position_id": position.id,
+                                "user_id": position.user_id,
+                                "symbol": position.symbol,
+                                "market": "CRYPTO" if position.exchange == "COINDCX" else "INDIA",
+                                "verdict": "UNAVAILABLE",
+                                "reason": "MARKET_DATA_UNAVAILABLE",
+                                "triggered_by": [],
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            lifecycle_ready = False
                     persistence = await database.upsert_paper_position(**updated)
                     if not (persistence.primary_applied or persistence.backup_applied):
                         raise RuntimeError("Paper-position update could not be persisted")
@@ -154,14 +253,7 @@ async def _paper_position_worker(app: FastAPI) -> None:
                             latest.user_id,
                             guardian.get_state(latest.user_id),
                         )
-                        # Terminate AI Swarm for this closed order
-                        try:
-                            swarm = await get_ai_swarm_service(app)
-                            await swarm.terminate_swarm(latest.client_order_id, updated.get("exit_reason", "AUTO_EXIT"))
-                            logger.info("AI Swarm terminated for auto-closed order %s", latest.client_order_id)
-                        except Exception as swarm_exc:
-                            logger.exception("Failed to terminate AI Swarm for auto-close: %s", swarm_exc)
-            except (RuntimeError, ValueError, OSError, httpx.HTTPError, RedisError):
+            except (RuntimeError, ValueError, KeyError, OSError, httpx.HTTPError, RedisError):
                 logger.exception("Paper position could not be advanced for %s", position.symbol)
                 lifecycle_ready = False
 
@@ -196,20 +288,21 @@ async def _shoonya_login_worker(app: FastAPI) -> None:
 
 
 async def _coindcx_watchdog_worker(app: FastAPI) -> None:
-    coindcx_adapter = CoinDCXAdapter()
     try:
-        await coindcx_adapter.start_watchdog()
-        logger.info("CoinDCX watchdog started - monitoring connectivity every %ds", coindcx_adapter.WATCHDOG_INTERVAL_SECONDS)
         while True:
-            await asyncio.sleep(60)
-            if coindcx_adapter.connection_state.name == "MAX_RETRIES_EXCEEDED":
-                logger.error("CoinDCX watchdog: max reconnect attempts exceeded, manual intervention required")
+            for adapter in tuple(getattr(app.state, "coindcx_adapters", {}).values()):
+                await adapter.start_watchdog()
+                if adapter.connection_state.name == "MAX_RETRIES_EXCEEDED":
+                    logger.error("CoinDCX watchdog exhausted retries; position sync is required")
+            await asyncio.sleep(5)
     except asyncio.CancelledError:
-        await coindcx_adapter.stop_watchdog()
+        for adapter in tuple(getattr(app.state, "coindcx_adapters", {}).values()):
+            await adapter.stop_watchdog()
         raise
     except Exception:
         logger.exception("CoinDCX watchdog worker failed")
-        await coindcx_adapter.stop_watchdog()
+        for adapter in tuple(getattr(app.state, "coindcx_adapters", {}).values()):
+            await adapter.stop_watchdog()
 
 
 async def _automation_scan_worker(app: FastAPI) -> None:
@@ -270,6 +363,9 @@ async def lifespan(app: FastAPI):
     app.state.opportunity_hub = OpportunityHub()
     app.state.paper_position_locks = {}
     app.state.paper_setup_locks = {}
+    app.state.coindcx_adapters = {}
+    app.state.master_auditor_cache = {}
+    app.state.master_auditor_verdicts = {}
     app.state.universe_scanner = UniverseScanner()
     app.state.paper_lifecycle_ready = False
     app.state.news_engine = NewsEngine(
@@ -332,8 +428,7 @@ async def lifespan(app: FastAPI):
     coindcx_watchdog_task = (
         asyncio.create_task(_coindcx_watchdog_worker(app))
         if get_settings().app_env.lower() == "production"
-        and get_settings().coindcx_api_key
-        and get_settings().coindcx_api_secret
+        and app.state.database.enabled
         else None
     )
     intraday_exit_task = (
@@ -425,7 +520,6 @@ app.include_router(news.router)
 app.include_router(preferences.router)
 app.include_router(ghost_admin.router)
 app.include_router(ghost_admin.activation_router)
-app.include_router(ai_swarm.router)
 
 
 @app.get("/health", include_in_schema=False)

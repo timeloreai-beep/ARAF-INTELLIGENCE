@@ -20,6 +20,7 @@ def _report(score=80, side="BUY"):
         "allRequiredPass": True,
         "isLiveVerified": True,
         "autoTradeEligible": score >= 90,
+        "manualEligible": score >= 90,
         "apexSetup": {"allowed": score >= 70},
         "bengaliSummary": "সব আবশ্যক গেট পাস।",
         "engines": [
@@ -28,12 +29,12 @@ def _report(score=80, side="BUY"):
     }
 
 
-def test_manual_alert_tiers_start_at_70_and_auto_trade_requires_90():
+def test_manual_alert_requires_90_and_auto_trade_requires_95():
     async def run():
         hub = OpportunityHub()
         await hub.set_settings("user-1", {"india_enabled": False, "dailyBudgetInr": 10_000})
         below_threshold = await hub.publish(
-            subject="user-1", report=_report(69), trusted_feed=True,
+            subject="user-1", report=_report(89), trusted_feed=True,
             scanner_gate_passed=True, news_guard_active=False,
             global_auto_trade_enabled=True, global_kill_switch=False,
             capital_inr=100_000, risk_pct=2, atr_value=1,
@@ -41,27 +42,25 @@ def test_manual_alert_tiers_start_at_70_and_auto_trade_requires_90():
         assert below_threshold is None
 
         standard = await hub.publish(
-            subject="user-1", report=_report(70), trusted_feed=True,
+            subject="user-1", report=_report(90), trusted_feed=True,
             scanner_gate_passed=True, news_guard_active=False,
             global_auto_trade_enabled=True, global_kill_switch=False,
             lifecycle_ready=True,
             capital_inr=100_000, risk_pct=2, atr_value=1,
         )
         assert standard is not None
-        assert standard["tierLabel"] == "Standard Opportunity (70%+)"
+        assert standard["tierLabel"] == "Prime Apex Opportunity (90%+)"
         assert standard["autoTradeEligible"] is False
         assert standard["executionEligible"] is True
         assert standard["bengaliReason"].startswith("সব আবশ্যক")
 
         high_conviction = await hub.publish(
-            subject="user-1", report=_report(80), trusted_feed=True,
+            subject="user-1", report=_report(89), trusted_feed=True,
             scanner_gate_passed=True, news_guard_active=False,
             global_auto_trade_enabled=True, global_kill_switch=False,
             capital_inr=100_000, risk_pct=2, atr_value=1,
         )
-        assert high_conviction is not None
-        assert high_conviction["tierLabel"] == "High-Conviction Opportunity (80%+)"
-        assert high_conviction["autoTradeEligible"] is False
+        assert high_conviction is None
 
         await hub.set_settings("user-1", {"india_enabled": True, "dailyBudgetInr": 10_000})
         prime_while_on = await hub.publish(
@@ -94,7 +93,7 @@ def test_alert_has_bengali_reason_and_expires_at_15_seconds():
         hub = OpportunityHub()
         now = datetime.now(timezone.utc)
         alert = await hub.publish(
-            subject="user-1", report=_report(80), trusted_feed=True,
+            subject="user-1", report=_report(90), trusted_feed=True,
             scanner_gate_passed=True, news_guard_active=False,
             global_auto_trade_enabled=False, global_kill_switch=False,
             capital_inr=100_000, risk_pct=2, atr_value=1, now=now,
@@ -110,7 +109,7 @@ def test_alert_has_bengali_reason_and_expires_at_15_seconds():
 
 def test_paper_option_opportunity_keeps_bearish_signal_and_buys_the_put():
     async def run():
-        report = _report(85, side="BUY")
+        report = _report(90, side="BUY")
         report.update({
             "signalSide": "SELL",
             "optionType": "PE",

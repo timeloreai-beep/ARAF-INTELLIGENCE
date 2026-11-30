@@ -420,7 +420,7 @@ def detect_hunter_unwinding_distribution(
     rvol_threshold: float = 2.0,
 ) -> dict[str, Any] | None:
     """
-    Detect Hunter/Institution UNWINDING (exiting positions) - triggers 100-Agent Swarm IMMEDIATE EXIT.
+    Detect Hunter/Institution UNWINDING (exiting positions) for market-risk reporting.
     
     Patterns:
     1. Crypto: Whale bid walls PULLED + Ask walls stacking + RVOL on red candles

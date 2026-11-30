@@ -194,6 +194,7 @@ class BinanceSpotFeedWorker(FeedWorker):
     async def _run(self) -> None:
         self._session = aiohttp.ClientSession()
         while self._running:
+            clean_disconnect = False
             try:
                 streams = "/".join(self._build_stream_name(s) for s in self.symbols)
                 url = f"{self.BASE_URL}/{streams}"
@@ -215,7 +216,9 @@ class BinanceSpotFeedWorker(FeedWorker):
                         elif msg.type == aiohttp.WSMsgType.ERROR:
                             raise RuntimeError(f"WS error: {ws.exception()}")
                         elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING):
+                            clean_disconnect = True
                             break
+                    clean_disconnect = True
 
             except asyncio.CancelledError:
                 raise
@@ -232,6 +235,9 @@ class BinanceSpotFeedWorker(FeedWorker):
                     await self._ws.close()
                 self._ws = None
                 await self._notify_status(False)
+
+            if clean_disconnect and self._running:
+                await asyncio.sleep(self.RECONNECT_DELAY)
 
     async def _handle_message(self, data: str) -> None:
         try:

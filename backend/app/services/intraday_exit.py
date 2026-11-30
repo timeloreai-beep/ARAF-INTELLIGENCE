@@ -9,7 +9,6 @@ from typing import Any
 from ..brokers.shoonya import ShoonyaAdapter
 from ..integrations.database import DatabaseHub
 from ..integrations.redis import RedisCache
-from ..services.ai_swarm import get_ai_swarm_service
 from ..quant.engines import evaluate_engine_suite, ENGINE_METADATA
 from ..services.scheduler import INDIA_TIMEZONE, is_india_market_open, is_india_market_holiday
 from ..config import get_settings
@@ -212,56 +211,9 @@ class IntradayExitEngine:
                 now=now,
             )
             status = await self.database.upsert_paper_position(**updated)
-            # Terminate AI Swarm for this closed order
-            try:
-                swarm = await get_ai_swarm_service(SimpleNamespace(state=SimpleNamespace(database=self.database)))
-                await swarm.terminate_swarm(position.client_order_id, reason)
-                logger.info("AI Swarm terminated for intraday exit order %s", position.client_order_id)
-            except Exception as swarm_exc:
-                logger.exception("Failed to terminate AI Swarm for intraday exit: %s", swarm_exc)
             return status.primary_applied or status.backup_applied
         except Exception as exc:
             logger.exception("Failed to exit paper position %s: %s", position.id, exc)
-            return False
-
-    async def _exit_live_position(
-        self,
-        position: Any,
-        live_price: float,
-        reason: str,
-        now: datetime,
-    ) -> bool:
-        try:
-            from ..schemas import OrderRequest
-            from ..services.automation import trading_day_ist
-            from ..routers.orders import _place_order_unlocked
-            from types import SimpleNamespace
-            
-            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-                database=self.database,
-                redis=self.redis,
-                mongo=SimpleNamespace(enabled=False),
-            )))
-            
-            exit_order = OrderRequest(
-                client_order_id=f"EXIT_{position.client_order_id}_{int(now.timestamp())}",
-                symbol=position.symbol,
-                exchange=position.exchange,
-                side="SELL" if position.side == "BUY" else "BUY",
-                operation="EXIT",
-                mode="PAPER" if position.mode == "PAPER" else "LIVE",
-                quantity=position.quantity,
-                entry_price=live_price,
-                stop_loss=live_price,
-                take_profit=live_price,
-                broker_token=position.broker_token,
-                is_auto_trade=position.is_auto_trade,
-            )
-            
-            result = await _place_order_unlocked(exit_order, request, position.user_id, None)
-            return result.get("success", False)
-        except Exception as exc:
-            logger.exception("Failed to exit live position %s: %s", position.client_order_id, exc)
             return False
 
     async def run_intraday_exit(self, now: datetime | None = None) -> dict[str, Any]:
@@ -280,6 +232,8 @@ class IntradayExitEngine:
         self._last_run_date = now_ist.date()
         
         logger.info("Starting 15:20 IST Intraday Auto-Exit at %s IST", now_ist.strftime("%H:%M:%S"))
+
+        live_mis = {"exited": 0, "failed": 0, "reason": "LIVE_TRADING_DISABLED"}
         
         try:
             positions = await self.database.list_open_paper_positions()
@@ -294,7 +248,7 @@ class IntradayExitEngine:
         
         if not india_positions:
             logger.info("No open Indian equity positions to process at 15:20 IST")
-            return {"status": "completed", "processed": 0, "exited": 0, "held": 0, "ist_time": now_ist.isoformat()}
+            return {"status": "completed", "processed": 0, "exited": 0, "held": 0, "live_mis": live_mis, "ist_time": now_ist.isoformat()}
         
         results = {"exited": 0, "held": 0, "errors": 0, "details": []}
         
@@ -405,6 +359,7 @@ class IntradayExitEngine:
         return {
             "status": "completed",
             "processed": len(india_positions),
+            "live_mis": live_mis,
             **results,
             "ist_time": now_ist.isoformat(),
         }
