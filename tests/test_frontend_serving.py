@@ -24,3 +24,22 @@ def test_fastapi_serves_terminal_files_from_static_directory():
     assert "HARDENED INSTITUTIONAL ENGINE" in client.get("/app.js").text
     assert "araf-api-base" in client.get("/").text
 
+
+def test_ghost_admin_is_served_locally_with_master_statuses():
+    response = TestClient(app).get("/admin-ghost-control")
+
+    assert response.status_code == 200
+    assert "Master AI Auditors" in response.text
+    assert all(
+        f'id="master-{status}"' in response.text
+        for status in (
+            "araf",
+            "aahil",
+            "auto-indian",
+            "auto-crypto",
+            "manual-mother",
+            "manual-father",
+        )
+    )
+    assert "workers.dev" not in response.text
+

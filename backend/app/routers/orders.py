@@ -2,16 +2,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pymongo.errors import PyMongoError
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..config import get_settings
 from ..dependencies import current_subject, get_risk_guardian
-from ..schemas import FastExitRequest, OrderRequest
+from ..schemas import FastExitRequest, OrderReconcileRequest, OrderRequest
 from ..services.risk import RiskGuardian
 from ..services.cost_calculator import CostCalculator, BrokerType, SegmentType
 from ..quant.confluence import evaluate_five_layers
@@ -21,6 +23,7 @@ from ..services.risk_persistence import (
     persist_risk_state,
 )
 from ..services.automation import trading_day_ist
+from ..services.price_feeds import get_price_feed_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -138,74 +141,103 @@ async def fast_exit(
 
 @router.post("/kill-all")
 async def kill_all(request: Request, subject: str = Depends(current_subject)) -> dict:
-    """Square off all open paper and live positions instantly."""
+    """Atomically close all open paper positions using fresh server feed prices."""
     database = request.app.state.database
-    guardian: RiskGuardian = Depends(get_risk_guardian)
+    if not database.enabled:
+        return JSONResponse(
+            status_code=503,
+            content={"success": False, "detail": "Paper position storage is unavailable"},
+        )
 
-    control = None
-    if database.enabled:
-        try:
-            control = await database.get_admin_control()
-        except RuntimeError:
-            pass
+    try:
+        positions = await database.list_open_user_paper_positions(subject)
+        if not positions:
+            return {
+                "success": True,
+                "closedPaper": 0,
+                "closedLive": 0,
+                "message": "No open paper positions; live broker execution is disabled",
+            }
 
-    if control and control.global_kill_switch:
-        raise HTTPException(status_code=403, detail={"code": "GLOBAL_KILL_SWITCH_ACTIVE"})
+        bus = get_price_feed_manager().get_bus()
+        now = datetime.now(timezone.utc)
+        exit_prices: dict[str, float] = {}
+        for position in positions:
+            tick = bus.get_latest(position.symbol.upper())
+            if tick is None and position.broker_token:
+                tick = bus.get_latest(position.broker_token.upper())
+            if tick is None:
+                raise RuntimeError(f"No server market price for {position.symbol}")
+            price = float(tick.price)
+            if not math.isfinite(price) or price <= 0:
+                raise RuntimeError(f"Invalid server market price for {position.symbol}")
+            age_seconds = (now - tick.timestamp).total_seconds()
+            if tick.quality != "LIVE" or age_seconds < 0 or age_seconds > 15:
+                raise RuntimeError(f"Fresh server market price unavailable for {position.symbol}")
+            exit_prices[position.id] = price
 
-    closed_paper = 0
+        closed_paper = await database.close_user_paper_positions_atomic(
+            subject, exit_prices
+        )
+        if closed_paper != len(positions):
+            raise RuntimeError("Atomic paper close count did not match the open positions")
+    except (
+        RuntimeError,
+        SQLAlchemyError,
+        OSError,
+        TimeoutError,
+        ValueError,
+        TypeError,
+        KeyError,
+        OverflowError,
+    ) as exc:
+        logger.exception("Atomic paper kill-all failed for user %s", subject)
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "detail": "No paper positions were closed"},
+        )
 
-    if database.enabled:
-        try:
-            paper_positions = await database.list_user_paper_positions(subject)
-            for pos in paper_positions:
-                if pos.status != "OPEN":
-                    continue
-                await database.upsert_paper_entry(
-                    order_values={
-                        "user_id": subject,
-                        "client_order_id": pos.client_order_id,
-                        "symbol": pos.symbol,
-                        "exchange": pos.exchange,
-                        "side": pos.side,
-                        "quantity": pos.quantity,
-                        "entry_price": pos.entry_price,
-                        "stop_loss": pos.stop_loss,
-                        "take_profit": pos.take_profit,
-                        "mode": "PAPER",
-                        "operation": "EXIT",
-                        "state": "PAPER_EXITED",
-                    },
-                    position_values={
-                        "user_id": subject,
-                        "client_order_id": pos.client_order_id,
-                        "symbol": pos.symbol,
-                        "exchange": pos.exchange,
-                        "broker_token": pos.broker_token,
-                        "side": pos.side,
-                        "quantity": pos.quantity,
-                        "entry_price": pos.entry_price,
-                        "stop_loss": pos.stop_loss,
-                        "take_profit": pos.take_profit,
-                        "trailing_distance": float(abs(pos.entry_price or 0 - float(pos.stop_loss or 0))) / 1.5
-                        if pos.entry_price and pos.stop_loss
-                        else 0,
-                        "favorable_price": float(pos.entry_price or 0),
-                        "pnl_fx_to_inr": float(pos.fx_to_inr or 1),
-                        "status": "CLOSED",
-                        "is_auto_trade": False,
-                        "realized_pnl": pos.realized_pnl or 0,
-                    },
-                )
-                closed_paper += 1
-        except Exception as e:
-            logger.exception("Could not square off paper positions during kill-all: %s", e)
-
-    closed_live = 0
     return {
         "success": True,
         "closedPaper": closed_paper,
-        "closedLive": closed_live,
-        "message": f"Squared off {closed_paper} paper positions; {closed_live} live positions",
+        "closedLive": 0,
+        "message": f"Atomically closed {closed_paper} paper positions; live broker execution is disabled",
+    }
+
+
+@router.post("/reconcile")
+async def reconcile_order(
+    payload: OrderReconcileRequest,
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    client_order_id = payload.clientOrderId.strip() or payload.brokerOrderId.strip()
+    if not client_order_id:
+        raise HTTPException(status_code=422, detail="clientOrderId is required for local reconciliation")
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Order ledger is unavailable")
+    try:
+        order = await database.get_order(subject, client_order_id)
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise HTTPException(status_code=503, detail="Order ledger lookup failed") from exc
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order was not found in the local ledger")
+    expected_broker = "COINDCX" if order.exchange == "COINDCX" else "SHOONYA"
+    if expected_broker != payload.broker:
+        raise HTTPException(status_code=409, detail="Order broker does not match the local ledger")
+    if order.mode != "PAPER":
+        raise HTTPException(
+            status_code=409,
+            detail="Live broker reconciliation is disabled; only paper orders are supported",
+        )
+    return {
+        "success": True,
+        "status": order.state,
+        "avgPrice": float(order.entry_price) if order.entry_price is not None else None,
+        "clientOrderId": order.client_order_id,
+        "mode": order.mode,
+        "source": "PAPER_LEDGER",
     }
 
 
@@ -226,20 +258,18 @@ async def _place_order_unlocked(
     guardian: RiskGuardian,
     *,
     trusted_opportunity: dict | None = None,
-    idempotency_lock: asyncio.Lock | None = None,
 ) -> dict:
     request_digest = hashlib.sha256(
         json.dumps(payload.model_dump(), sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     idempotency_key = f"{subject}:{payload.client_order_id}"
-    async with (idempotency_lock or asyncio.Lock()):
-        if idempotency_key in _idem:
-            cached = _idem[idempotency_key]
-            if cached["request_digest"] != request_digest:
-                raise HTTPException(status_code=409, detail="Client order ID was already used with different parameters")
-            if cached.get("status") == "IN_PROGRESS":
-                raise HTTPException(status_code=409, detail="Client order ID is currently being processed")
-            return cached["result"]
+    if idempotency_key in _idem:
+        cached = _idem[idempotency_key]
+        if cached["request_digest"] != request_digest:
+            raise HTTPException(status_code=409, detail="Client order ID was already used with different parameters")
+        if cached.get("status") == "IN_PROGRESS":
+            raise HTTPException(status_code=409, detail="Client order ID is currently being processed")
+        return cached["result"]
 
     database = request.app.state.database
     redis = request.app.state.redis
@@ -769,7 +799,6 @@ async def _place_order(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
-            idempotency_lock=idempotency_lock,
         )
 
 
@@ -780,7 +809,6 @@ async def _place_order_locked(
     guardian: RiskGuardian,
     *,
     trusted_opportunity: dict | None = None,
-    idempotency_lock: asyncio.Lock | None = None,
 ) -> dict:
     database = request.app.state.database
     if (
@@ -794,7 +822,6 @@ async def _place_order_locked(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
-            idempotency_lock=idempotency_lock,
         )
 
     locks = getattr(request.app.state, "paper_setup_locks", None)
@@ -818,5 +845,4 @@ async def _place_order_locked(
             subject,
             guardian,
             trusted_opportunity=trusted_opportunity,
-            idempotency_lock=idempotency_lock,
         )

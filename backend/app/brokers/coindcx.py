@@ -104,7 +104,7 @@ class CoinDCXAdapter(BrokerAdapter):
             async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(self.PUBLIC_PRICE_URL)
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
             response.raise_for_status()
             data = response.json()
             return isinstance(data, (dict, list)) and bool(data)
@@ -127,7 +127,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
             return response.status_code < 300
         except (httpx.HTTPError, OSError, RuntimeError):
             return False
@@ -248,7 +248,7 @@ class CoinDCXAdapter(BrokerAdapter):
             async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(self.PUBLIC_PRICE_URL)
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
         except (httpx.HTTPError, OSError, RuntimeError):
             self._connection_state = ConnectionState.DISCONNECTED
             raise
@@ -305,7 +305,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
         except (httpx.HTTPError, OSError, RuntimeError):
             self._connection_state = ConnectionState.DISCONNECTED
             raise
@@ -345,7 +345,7 @@ class CoinDCXAdapter(BrokerAdapter):
                             "X-AUTH-SIGNATURE": signature,
                         },
                     )
-                    await self.rate_limit_backoff.handle_response(response, max_retries=3)
+                    await self.rate_limit_backoff.handle_response(response)
                 except (httpx.HTTPError, OSError, RuntimeError):
                     self._connection_state = ConnectionState.DISCONNECTED
                     raise
@@ -398,7 +398,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-                await self.rate_limit_backoff.handle_response(response, max_retries=3)
+                await self.rate_limit_backoff.handle_response(response)
                 data = response.json()
                 
                 if isinstance(data, dict):
@@ -435,7 +435,7 @@ class CoinDCXAdapter(BrokerAdapter):
                         "X-AUTH-SIGNATURE": signature,
                     },
                 )
-                await self.rate_limit_backoff.handle_response(response, max_retries=3)
+                await self.rate_limit_backoff.handle_response(response)
                 futures_data = response.json()
                 
                 if isinstance(futures_data, dict):

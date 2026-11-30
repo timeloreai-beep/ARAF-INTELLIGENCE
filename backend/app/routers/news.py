@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends, Request, Body
-from typing import List, Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 from ..dependencies import current_subject
@@ -40,6 +40,38 @@ async def news_feed(
     snapshot = await engine.poll_due()
     snapshot = _add_summaries_to_snapshot(snapshot, engine)
     return {"success": True, **snapshot}
+
+
+@router.get("/article")
+async def news_article(
+    request: Request,
+    url: str = Query(min_length=1, max_length=2048),
+    tl: str = Query(default="en", max_length=8),
+    title: str = Query(default="", max_length=500),
+    _subject: str = Depends(current_subject),
+) -> dict:
+    items = request.app.state.news_engine.snapshot().get("items", [])
+    item = next(
+        (entry for entry in items if isinstance(entry, dict) and entry.get("link") == url),
+        None,
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Article is not in the local news feed")
+
+    article_title = str(item.get("title") or title).strip()
+    content = str(item.get("fullText") or item.get("content") or item.get("summary") or "").strip()
+    if not article_title and not content:
+        raise HTTPException(status_code=404, detail="Article content is unavailable")
+    paragraphs = [part.strip() for part in content.splitlines() if part.strip()]
+    if not paragraphs:
+        paragraphs = [content or article_title]
+    return {
+        "success": True,
+        "title": article_title,
+        "paragraphs": paragraphs,
+        "language": tl,
+        "contentType": "cached_article" if item.get("fullText") or item.get("content") else "cached_summary",
+    }
 
 
 @router.post("/translate", response_model=TranslateResponse)

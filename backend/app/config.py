@@ -18,7 +18,6 @@ class Settings(BaseSettings):
     pin_ttl_minutes: int = 720
     cors_origins: str = "http://localhost:3000"
     live_trading_enabled: bool = False
-    legacy_worker_url: str = "https://soft-dawn-28a0.timeloreai.workers.dev/"
 
     supabase_database_url: str = ""
     neon_database_url: str = ""

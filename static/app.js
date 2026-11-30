@@ -1,8 +1,7 @@
 /* ==========================================================================
    ARAF INTELLIGENCE — HARDENED INSTITUTIONAL ENGINE (app.js)
    Architecture: Zero-Trust Client • RAM X-Pin-Token • Bearer Auth
-                 100ms Binance L2 WS Depth (Spot Ref Labeled)
-                 Master Shoonya Relay & Unified PC Tunnel Support
+                 Same-Origin FastAPI Price Feed • Paper-Only Execution
                  Two-Way Intraday Engine (BUY / SHORT / CALL / PUT / NO TRADE)
                  EMA(9/21), RSI(14), 30m Candles, Protected 1-Click EXIT
                  Complete 10+8 Quant Engine • Walk-Forward Overfitting Guard
@@ -16,10 +15,10 @@ const FASTAPI_TARGET_ROUTES = Object.freeze({
     news_feed: "/news/feed",
     ai_guardian: "/ai_guardian",
     get_risk_state: "/risk/state",
+    save_master_user: "/auth/master-user",
     get_master_user: "/auth/master-user",
     get_subscription_upi_intent: "/auth/subscription/upi-intent",
     submit_subscription_payment_proof: "/auth/subscription/payment-proof",
-    save_master_user: "/auth/master-user",
     submit_kyc: "/auth/kyc",
     send_real_otp: "/auth/otp/send",
     verify_server_otp: "/auth/otp/verify",
@@ -28,13 +27,30 @@ const FASTAPI_TARGET_ROUTES = Object.freeze({
     logout_session: "/auth/logout",
     login_with_trader_uid: "/auth/resolve-trader-uid",
     ipo_feed: "/ipo/feed",
-    ipo_news_feed: "/ipo/news_feed"
+    ipo_news_feed: "/ipo/news_feed",
+    search_stock: "/api/market/search",
+    historical_candles: "/api/market/candles",
+    coindcx_market_feed: "/api/market/coindcx-feed",
+    master_market_feed: "/api/market/master-feed",
+    public_market_feed: "/api/market/public-feed",
+    deep_scanner: "/api/market/deep-scan",
+    asset_details: "/api/market/asset-details",
+    crypto_derivatives: "/api/market/crypto/derivatives",
+    crypto_tickers: "/api/market/crypto/tickers",
+    usd_inr: "/api/market/fx/usd-inr",
+    fast_exit: "/orders/fast-exit",
+    broker_positions: "/brokers/positions",
+    reconcile_order: "/orders/reconcile",
+    shoonya_auto_login: "/brokers/shoonya/auto-login",
+    get_broker_vault_status: "/brokers/vault/status",
+    delete_broker_vault: "/brokers/vault/delete",
+    save_broker_vault: "/brokers/vault/save",
+    broker_balances: "/brokers/balances",
+    broker_holdings: "/brokers/holdings",
+    broker_orders: "/brokers/orders",
+    translate_text: "/news/translate",
+    news_article: "/news/article"
 });
-const FASTAPI_AUTH_FALLBACK_TARGETS = new Set([
-    "get_master_user",
-    "login_with_trader_uid"
-]);
-const FASTAPI_NO_LEGACY_TARGETS = new Set(["ai_guardian"]);
 const LOCAL_TERMINAL_SETTINGS_KEY = "ARAF_TERMINAL_SETTINGS";
 let terminalPreferences = {
     theme: "light",
@@ -81,14 +97,13 @@ let newsVoiceDigestEnabled = true;
 
 async function syncLiveUsdInrRate() {
     try {
-        const res = await fetch("https://api.exchangerate-api.com/v4/latest/USD");
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const rate = Number(data?.rates?.INR);
+        const response = await secureApiCall("usd_inr");
+        if (!response.ok) throw new Error(response.data?.detail || `HTTP ${response.status}`);
+        const rate = Number(response.data?.rate);
         if (Number.isFinite(rate) && rate > 0) {
             FX_RATE_STATE = {
                 usdToInr: rate,
-                source: "EXCHANGERATE_API",
+                source: response.data.source || "FASTAPI_MARKET_FX",
                 updatedAt: Date.now(),
                 quality: "DERIVED"
             };
@@ -312,7 +327,7 @@ function normalizeFastApiTargetResponse(target, response) {
     if (target === "health" && response.ok && response.data) {
         response.data = {
             ...response.data,
-            ok: response.data.status === "ok",
+            ok: response.data.status === "ok" || response.data.status === "healthy",
             liveTradingEnabled: response.data.live_trading_enabled === true
         };
     }
@@ -321,60 +336,24 @@ function normalizeFastApiTargetResponse(target, response) {
 
 async function secureApiCall(target, options = {}) {
     const fastApiPath = FASTAPI_TARGET_ROUTES[target];
-    if (fastApiPath) {
-        const response = await fastApiRequest(fastApiPath, {
-            method: options.method || "GET",
-            body: options.jsonBody,
-            headers: options.headers,
-            timeoutMs: options.timeoutMs,
-            forceTokenRefresh: options.forceTokenRefresh === true
-        });
-        const fallbackStatuses = target === "get_master_user"
-            ? [0, 401, 404, 500, 501, 502, 503, 504]
-            : [0, 404, 500, 501, 502, 503, 504];
-        if (
-            response.ok ||
-            FASTAPI_NO_LEGACY_TARGETS.has(target) ||
-            !FASTAPI_AUTH_FALLBACK_TARGETS.has(target) ||
-            !fallbackStatuses.includes(response.status)
-        ) {
-            return normalizeFastApiTargetResponse(target, response);
-        }
+    if (!fastApiPath) {
+        return {
+            ok: false,
+            status: 501,
+            data: { error: `No local FastAPI route is configured for ${target}` }
+        };
     }
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs || 15000);
-
-    try {
-        const headers = { ...(options.headers || {}) };
-        if (auth.currentUser) {
-            const idToken = await auth.currentUser.getIdToken(options.forceTokenRefresh === true);
-            headers["Authorization"] = `Bearer ${idToken}`;
-        }
-        if (SESSION_VAULT.pinSessionToken) {
-            headers["X-Pin-Token"] = SESSION_VAULT.pinSessionToken;
-        }
-        if (options.jsonBody !== undefined) {
-            headers["Content-Type"] = "application/json";
-        }
-
-        const proxyQuery = new URLSearchParams({ target });
-        if (options.query) {
-            new URLSearchParams(options.query).forEach((value, key) => proxyQuery.append(key, value));
-        }
-        const res = await fetch(`${FASTAPI_BASE_URL}/legacy?${proxyQuery.toString()}`, {
-            method: options.method || "GET",
-            headers,
-            body: options.jsonBody !== undefined ? JSON.stringify(options.jsonBody) : options.body,
-            signal: controller.signal
-        });
-        const data = await res.json().catch(() => ({}));
-        return { ok: res.ok, status: res.status, data };
-    } catch (e) {
-        return { ok: false, status: 0, data: { error: e.name === "AbortError" ? "Request timeout" : e.message } };
-    } finally {
-        clearTimeout(timeoutId);
-    }
+    const query = new URLSearchParams(options.query || "");
+    const queryString = query.toString();
+    const path = queryString ? `${fastApiPath}?${queryString}` : fastApiPath;
+    const response = await fastApiRequest(path, {
+        method: options.method || "GET",
+        body: options.jsonBody,
+        headers: options.headers,
+        timeoutMs: options.timeoutMs,
+        forceTokenRefresh: options.forceTokenRefresh === true
+    });
+    return normalizeFastApiTargetResponse(target, response);
 }
 
 function loadLocalTerminalPreferences() {
@@ -383,6 +362,10 @@ function loadLocalTerminalPreferences() {
         terminalPreferences = { ...terminalPreferences, ...(saved && typeof saved === "object" ? saved : {}) };
     } catch (error) {
         console.warn("[Preferences] Ignoring invalid local terminal settings:", error.message);
+    }
+    if (terminalPreferences.customRelayUrl) {
+        delete terminalPreferences.customRelayUrl;
+        localStorage.setItem(LOCAL_TERMINAL_SETTINGS_KEY, JSON.stringify(terminalPreferences));
     }
     applyTerminalTheme(terminalPreferences.theme);
     if (terminalPreferences.news_lang) SESSION_VAULT.newsLang = terminalPreferences.news_lang;
@@ -1329,7 +1312,7 @@ async function unlockTerminalSuccess() {
             SESSION_VAULT.voiceLang = d.preferences.voiceLang || "en-US";
             SESSION_VAULT.newsLang = d.preferences.newsLang || "en-US";
             SESSION_VAULT.aiChatLang = d.preferences.aiChatLang || "en-US";
-            SESSION_VAULT.customRelayUrl = d.preferences.customRelayUrl || "";
+            SESSION_VAULT.customRelayUrl = "";
 
             const langDropdown = document.getElementById("settingVoiceLanguage");
             if (langDropdown) langDropdown.value = SESSION_VAULT.voiceLang;
@@ -1339,7 +1322,7 @@ async function unlockTerminalSuccess() {
             const relayBadge = document.getElementById("relayUrlStatusBadge");
             if (relayInput) relayInput.value = SESSION_VAULT.customRelayUrl;
             if (relayBadge) {
-                relayBadge.textContent = SESSION_VAULT.customRelayUrl ? "ACTIVE" : "UNSET";
+                relayBadge.textContent = SESSION_VAULT.customRelayUrl ? "LOCAL ONLY" : "UNSET";
                 relayBadge.className = SESSION_VAULT.customRelayUrl
                     ? "text-[8px] bg-[#00d09c]/20 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30"
                     : "text-[8px] bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded font-mono font-bold border border-slate-200";
@@ -2118,8 +2101,7 @@ async function searchAndLoadInAppChart() {
 
     if (upper.endsWith("USDT") || ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "PAXG"].includes(upper)) {
         const pair = upper.endsWith("USDT") ? upper : `${upper}USDT`;
-        const exchPrefix = SESSION_VAULT.coindcxLinked ? "COINDCX" : "BINANCE";
-        initTradingViewChart(`${exchPrefix}:${pair}`, "");
+        initTradingViewChart(`COINDCX:${pair}`, "");
         return;
     }
     const res = await secureApiCall("search_stock", {
@@ -2197,37 +2179,16 @@ async function initTradingViewChart(symbolName, yahooOverride = "") {
     try {
         if (isCrypto) {
             const pair = rawSym.replace("-USD", "USDT").replace(/[^A-Z0-9]/gi, "").toUpperCase();
-            if (SESSION_VAULT.coindcxLinked && auth.currentUser) {
-                const apiTf = activeChartTimeframe === "15s" ? "1m" : activeChartTimeframe;
-                const cRes = await secureApiCall("historical_candles", {
-                    method: "GET",
-                    query: `symbol=${encodeURIComponent(pair)}&timeframe=${apiTf}&range=5d`
-                });
-                if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
-                    candles = cRes.data.candles.map(c => ({ time: Math.floor(c.time / 1000), open: c.open, high: c.high, low: c.low, close: c.close }));
-                    sourceLabel = cRes.data.source || "COINDCX DIRECT";
-                }
-            } else if (activeChartTimeframe === "15s") {
-                const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=1s&limit=900`);
-                if (r.ok) {
-                    const raw = await r.json();
-                    const buckets = new Map();
-                    (raw || []).forEach(k => {
-                        const bTime = Math.floor(Math.floor(+k[0] / 1000) / 15) * 15;
-                        const prev = buckets.get(bTime);
-                        if (!prev) buckets.set(bTime, { time: bTime, open: +k[1], high: +k[2], low: +k[3], close: +k[4] });
-                        else { prev.high = Math.max(prev.high, +k[2]); prev.low = Math.min(prev.low, +k[3]); prev.close = +k[4]; }
-                    });
-                    candles = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
-                    sourceLabel = "BINANCE 15S LIVE";
-                }
-            } else {
-                const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${activeChartTimeframe}&limit=100`);
-                if (r.ok) {
-                    const raw = await r.json();
-                    candles = (raw || []).map(k => ({ time: Math.floor(+k[0] / 1000), open: +k[1], high: +k[2], low: +k[3], close: +k[4] }));
-                    sourceLabel = `BINANCE ${activeChartTimeframe.toUpperCase()} LIVE`;
-                }
+            const apiTf = activeChartTimeframe === "15s" ? "1m" : activeChartTimeframe;
+            const cRes = await secureApiCall("historical_candles", {
+                method: "GET",
+                query: `symbol=${encodeURIComponent(pair)}&exchange=COINDCX&timeframe=${apiTf}&range=5d`
+            });
+            if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
+                candles = cRes.data.candles.map(c => ({ time: Math.floor(c.time / 1000), open: c.open, high: c.high, low: c.low, close: c.close }));
+                sourceLabel = activeChartTimeframe === "15s"
+                    ? `${cRes.data.source || "COINDCX"} 1M SOURCE`
+                    : cRes.data.source || "COINDCX CLOSED CANDLES";
             }
         } else {
             const apiTf = activeChartTimeframe === "15s" ? "1m" : activeChartTimeframe;
@@ -2368,38 +2329,33 @@ async function loadRealHistoricalCandles(assetId) {
         let bars = [];
         if (asset.category === "crypto" || asset.id === "goldmcx") {
             const sym = asset.id === "goldmcx" ? "PAXGUSDT" : asset.orderKey;
-            if (SESSION_VAULT.coindcxLinked && auth.currentUser) {
-                const cRes = await secureApiCall("historical_candles", {
-                    method: "GET",
-                    query: `symbol=${encodeURIComponent(sym)}&timeframe=15m&range=5d`
-                });
-                if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
-                    bars = cRes.data.candles.map(c => ({ ...c, isClosed: true, source: cRes.data.source || "COINDCX_DIRECT" }));
-                }
-            } else {
-                const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=15m&limit=200`);
-                if (!res.ok) return;
-                const raw = await res.json();
-                if (Array.isArray(raw)) {
-                    bars = raw.map(k => ({
-                        time: Number(k[0]), open: Number(k[1]), high: Number(k[2]),
-                        low: Number(k[3]), close: Number(k[4]), volume: Number(k[5] || 0),
-                        isClosed: true, source: "BINANCE_SPOT_KLINES"
-                    })).filter(b => Number.isFinite(b.close) && b.close > 0 && b.high >= b.low);
-                }
+            const cRes = await secureApiCall("historical_candles", {
+                method: "GET",
+                query: `symbol=${encodeURIComponent(sym)}&exchange=COINDCX&timeframe=15m&range=5d`
+            });
+            if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
+                bars = cRes.data.candles.map(c => ({ ...c, isClosed: true, source: cRes.data.source || "COINDCX_CLOSED_CANDLES" }));
             }
         } else {
             let data = null;
+            const exchange = String(asset.symbol || "").split(":")[0] || "NSE";
+            const yahooSymbol = ({
+                NIFTY: "^NSEI",
+                BANKNIFTY: "^NSEBANK",
+                SENSEX: "^BSESN",
+                BANKEX: "^BSEBANK",
+                VIX: "^INDIAVIX"
+            })[asset.orderKey] || `${asset.orderKey}.${exchange === "BSE" ? "BO" : "NS"}`;
             if (SESSION_VAULT.shoonyaLinked && auth.currentUser) {
                 const sRes = await secureApiCall("historical_candles", {
                     method: "GET",
-                    query: `symbol=${encodeURIComponent(asset.orderKey)}&timeframe=15m&range=5d`
+                    query: `symbol=${encodeURIComponent(asset.orderKey)}&exchange=${encodeURIComponent(exchange)}&yahooSymbol=${encodeURIComponent(yahooSymbol)}&timeframe=15m&range=5d`
                 });
                 data = sRes.data;
             } else {
                 const res = await secureApiCall("historical_candles", {
                     method: "GET",
-                    query: `symbol=${encodeURIComponent(asset.orderKey)}&timeframe=15m&range=5d`
+                    query: `symbol=${encodeURIComponent(asset.orderKey)}&exchange=${encodeURIComponent(exchange)}&yahooSymbol=${encodeURIComponent(yahooSymbol)}&timeframe=15m&range=5d`
                 });
                 if (res.ok) data = res.data;
             }
@@ -2571,74 +2527,48 @@ function updateTickerTape(valId, chgId, formattedPrice, change) {
 function connectBinanceWs() {
     if (binanceWs && (binanceWs.readyState === WebSocket.OPEN || binanceWs.readyState === WebSocket.CONNECTING)) return;
     try {
-        const streams = [
-            "btcusdt@ticker", "ethusdt@ticker", "paxgusdt@ticker",
-            "btcusdt@depth20@100ms", "ethusdt@depth20@100ms", "paxgusdt@depth20@100ms"
-        ].join("/");
-        binanceWs = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams}`);
+        const socketUrl = new URL(`${FASTAPI_BASE_URL}/ws/prices`, window.location.href);
+        socketUrl.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        socketUrl.searchParams.set("symbols", "BTCUSDT,ETHUSDT,PAXGUSDT");
+        binanceWs = new WebSocket(socketUrl.toString());
         binanceWs.onopen = () => { binanceReconnectAttempts = 0; };
         binanceWs.onmessage = (event) => {
             try {
                 const msg = JSON.parse(event.data);
                 if (!msg || !msg.data) return;
-
-                if (msg.stream && msg.stream.includes("@depth20")) {
-                    const sym = msg.stream.split("@")[0].toUpperCase();
-                    const bids = msg.data.bids || [];
-                    const asks = msg.data.asks || [];
-                    if (bids.length > 0 && asks.length > 0) {
-                        const bestBid = Number(bids[0][0]);
-                        const bestAsk = Number(asks[0][0]);
-                        const bidNotional = bids.reduce((a, l) => {
-                            const p = Number(l?.[0]), q = Number(l?.[1]);
-                            return (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) ? a + (p * q) : a;
-                        }, 0);
-                        const askNotional = asks.reduce((a, l) => {
-                            const p = Number(l?.[0]), q = Number(l?.[1]);
-                            return (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) ? a + (p * q) : a;
-                        }, 0);
-                        const total = bidNotional + askNotional;
-                        if (Number.isFinite(total) && total > 0 && bestBid > 0 && bestAsk >= bestBid) {
-                            const bPct = Math.round((bidNotional / total) * 100);
-                            LIVE_L2_DEPTH_MAP[sym] = {
-                                buyers: bPct, sellers: 100 - bPct,
-                                isBlock: bPct >= 75 || bPct <= 25,
-                                status: "LIVE", method: "BINANCE_SPOT_L2_100MS",
-                                marketType: "SPOT_REF",
-                                bestBid, bestAsk, depthNotional: total, hasL2: true, updatedAt: Date.now()
-                            };
-                        }
-                    }
-                    return;
-                }
-
-                const d = msg.data;
-                if (!d || !d.c) return;
-                const priceVal = Number(d.c);
-                if (!Number.isFinite(priceVal) || priceVal <= 0) return;
-
-                const priceFormatted = priceVal.toLocaleString("en-US", { style: "currency", currency: "USD" });
-                const changePercent = `${parseFloat(d.P) >= 0 ? "+" : ""}${parseFloat(d.P).toFixed(2)}%`;
-                const common = {
-                    source: "BINANCE_SPOT_WS", exchange: "BINANCE_SPOT", marketType: "SPOT_REF", segment: "CRYPTO_SPOT_REF",
-                    last: priceVal, high: Number(d.h || priceVal), low: Number(d.l || priceVal),
-                    change: changePercent, eventTime: Number(d.E || Date.now()), quality: "LIVE"
-                };
-
-                if (d.s === "BTCUSDT") {
-                    const el = document.getElementById("tickerBtc"); if (el) el.textContent = priceFormatted;
-                    ingestNormalizedTick({ ...common, assetId: "btcusdt", symbol: "BTCUSDT" });
-                }
-                if (d.s === "ETHUSDT") {
-                    const el = document.getElementById("tickerEth"); if (el) el.textContent = priceFormatted;
-                    ingestNormalizedTick({ ...common, assetId: "ethusdt", symbol: "ETHUSDT" });
-                }
-                if (d.s === "PAXGUSDT") {
-                    const el = document.getElementById("tickerGold"); if (el) el.textContent = priceFormatted;
-                    ingestNormalizedTick({ ...common, assetId: "goldmcx", symbol: "PAXGUSDT" });
-                }
+                const ticks = msg.type === "snapshot"
+                    ? Object.values(msg.data).filter(Boolean)
+                    : [msg.data];
+                ticks.forEach(d => {
+                    const symbol = String(d.symbol || "").toUpperCase();
+                    const priceVal = Number(d.price);
+                    if (!Number.isFinite(priceVal) || priceVal <= 0) return;
+                    const asset = {
+                        BTCUSDT: { id: "btcusdt", ticker: "tickerBtc" },
+                        ETHUSDT: { id: "ethusdt", ticker: "tickerEth" },
+                        PAXGUSDT: { id: "goldmcx", ticker: "tickerGold" }
+                    }[symbol];
+                    if (!asset) return;
+                    const priceFormatted = priceVal.toLocaleString("en-US", { style: "currency", currency: "USD" });
+                    const percent = Number(d.change_24h_pct || 0);
+                    const common = {
+                        source: d.source || "FASTAPI_PRICE_FEED",
+                        exchange: d.exchange || "COINDCX",
+                        marketType: "CRYPTO_SPOT",
+                        segment: "CRYPTO_SPOT",
+                        last: priceVal,
+                        high: Number(d.high_24h || priceVal),
+                        low: Number(d.low_24h || priceVal),
+                        change: `${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`,
+                        eventTime: Date.parse(d.timestamp) || Date.now(),
+                        quality: d.quality || "STALE"
+                    };
+                    const ticker = document.getElementById(asset.ticker);
+                    if (ticker) ticker.textContent = priceFormatted;
+                    ingestNormalizedTick({ ...common, assetId: asset.id, symbol });
+                });
             } catch (err) {
-                console.warn("[Binance WS Parse]:", err.message);
+                console.warn("[FastAPI Price WS Parse]:", err.message);
             }
         };
         binanceWs.onclose = () => {
@@ -2648,13 +2578,13 @@ function connectBinanceWs() {
         };
         binanceWs.onerror = () => binanceWs?.close();
     } catch (e) {
-        console.warn("[Binance WS Init]:", e.message);
+        console.warn("[FastAPI Price WS Init]:", e.message);
     }
 }
 
 async function syncCoinDcxOrBinanceFeed() {
     if (SESSION_VAULT.coindcxLinked && auth.currentUser && isTerminalUnlocked) {
-        // Keep the Binance WS alive as a permanent crypto reference feed.
+        // Keep the same-origin price feed alive as the crypto reference stream.
         connectBinanceWs();
         const cRes = await secureApiCall("coindcx_market_feed", { method: "GET" });
         if (cRes.ok && cRes.data?.success && cRes.data.coindcxConnected && cRes.data.quotes) {
@@ -2711,7 +2641,7 @@ async function syncCoinDcxOrBinanceFeed() {
         }
     }
 
-    // Pull live crypto feed from Binance regardless of CoinDCX connection.
+    // Keep the backend-managed crypto reference feed connected.
     connectBinanceWs();
     updateAutoTradeRouteBadge();
 }
@@ -3009,26 +2939,27 @@ async function fetchCryptoDerivativesSnapshot(orderKey) {
     if (cached && (Date.now() - cached.updatedAt < 60000)) return cached;
 
     try {
-        const [premRes, oiRes] = await Promise.allSettled([
-            fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(sym)}`),
-            fetch(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(sym)}`)
-        ]);
-        const prem = premRes.status === "fulfilled" && premRes.value.ok ? await premRes.value.json().catch(() => null) : null;
-        const oi = oiRes.status === "fulfilled" && oiRes.value.ok ? await oiRes.value.json().catch(() => null) : null;
-
-        if (!prem && !oi) return { status: "UNAVAILABLE", fundingRatePct: null, openInterest: null, source: "BINANCE_FAPI", updatedAt: Date.now() };
+        const response = await secureApiCall("crypto_derivatives", {
+            method: "GET",
+            query: `symbol=${encodeURIComponent(sym)}`
+        });
+        if (!response.ok || response.data?.success !== true) {
+            return { status: "UNAVAILABLE", fundingRatePct: null, openInterest: null, source: "FASTAPI_MARKET", updatedAt: Date.now() };
+        }
+        const prem = response.data.premium;
+        const oi = response.data.open_interest;
         const snap = {
             status: "LIVE",
             fundingRatePct: prem?.lastFundingRate !== undefined ? Number((Number(prem.lastFundingRate) * 100).toFixed(4)) : null,
             markPrice: prem?.markPrice ? Number(prem.markPrice) : null,
             openInterest: oi?.openInterest ? Number(Number(oi.openInterest).toFixed(2)) : null,
-            source: "BINANCE_FUTURES_PUBLIC",
+            source: response.data.source || "FASTAPI_MARKET",
             updatedAt: Date.now()
         };
         CRYPTO_DERIVATIVES_CACHE[sym] = snap;
         return snap;
     } catch (e) {
-        return { status: "UNAVAILABLE", fundingRatePct: null, openInterest: null, source: "BINANCE_FAPI", updatedAt: Date.now() };
+        return { status: "UNAVAILABLE", fundingRatePct: null, openInterest: null, source: "FASTAPI_MARKET", updatedAt: Date.now() };
     }
 }
 
@@ -4032,37 +3963,29 @@ async function fetchQuickCandlesForScanner(item) {
         const nowMs = Date.now();
         if (item.category === "crypto" || item.category === "commodity") {
             const sym = item.orderKey === "PAXG" ? "PAXGUSDT" : item.orderKey;
-            if (SESSION_VAULT.coindcxLinked && auth.currentUser) {
-                const cRes = await secureApiCall("historical_candles", {
-                    method: "GET",
-                    query: `symbol=${encodeURIComponent(sym)}&timeframe=15m&range=5d`
-                });
-                const currentBucketStart = Math.floor(nowMs / 900000) * 900000;
-                if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
-                    return cRes.data.candles.filter(c => Number(c.time) < currentBucketStart).map(c => ({ ...c, isClosed: true })).slice(-60);
-                }
+            const cRes = await secureApiCall("historical_candles", {
+                method: "GET",
+                query: `symbol=${encodeURIComponent(sym)}&exchange=COINDCX&timeframe=15m&range=5d`
+            });
+            const currentBucketStart = Math.floor(nowMs / 900000) * 900000;
+            if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
+                return cRes.data.candles.filter(c => Number(c.time) < currentBucketStart).map(c => ({ ...c, isClosed: true })).slice(-60);
             }
-            const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(sym)}&interval=15m&limit=200`);
-            if (!r.ok) return [];
-            const raw = await r.json();
-            if (!Array.isArray(raw)) return [];
-            return raw
-                .filter(k => Number(k[6]) < nowMs)
-                .map(k => ({ time: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5], isClosed: true }))
-                .slice(-60);
+            return [];
         }
         const ySym = item.yahooSymbol || (item.orderKey === "NIFTY" ? "^NSEI" : item.orderKey === "BANKNIFTY" ? "^NSEBANK" : item.orderKey === "SENSEX" ? "^BSESN" : `${item.orderKey}.NS`);
+        const exchange = item.exchange || String(item.symbol || "").split(":")[0] || "NSE";
         let j = null;
         if (SESSION_VAULT.shoonyaLinked && auth.currentUser) {
             const sRes = await secureApiCall("historical_candles", {
                 method: "GET",
-                query: `symbol=${encodeURIComponent(item.orderKey)}&yahooSymbol=${encodeURIComponent(ySym)}&timeframe=15m&range=5d`
+                query: `symbol=${encodeURIComponent(item.orderKey)}&exchange=${encodeURIComponent(exchange)}&yahooSymbol=${encodeURIComponent(ySym)}&timeframe=15m&range=5d`
             });
             j = sRes.data;
         } else {
             const r = await secureApiCall("historical_candles", {
                 method: "GET",
-                query: `symbol=${encodeURIComponent(item.orderKey)}&yahooSymbol=${encodeURIComponent(ySym)}&timeframe=15m&range=5d`
+                query: `symbol=${encodeURIComponent(item.orderKey)}&exchange=${encodeURIComponent(exchange)}&yahooSymbol=${encodeURIComponent(ySym)}&timeframe=15m&range=5d`
             });
             j = r.ok ? r.data : null;
         }
@@ -4118,7 +4041,7 @@ async function runFullMarketDiamondScan(isManual = false) {
                 method: "GET",
                 query: "eligibleOnly=1&page=1&pageSize=500"
             }).then(r => r.ok ? r.data : null).catch(() => null),
-            fetch("https://api.binance.com/api/v3/ticker/24hr").then(r => r.ok ? r.json() : null).catch(() => null)
+            secureApiCall("crypto_tickers").then(r => r.ok && Array.isArray(r.data?.items) ? r.data.items : null).catch(() => null)
         ]);
 
         const universeItems = [];
@@ -4567,7 +4490,7 @@ async function openSearchedAssetDetailModal(item) {
     try {
         const res = await secureApiCall("asset_details", {
             method: "GET",
-            query: `symbol=${encodeURIComponent(item.symbol || item.orderKey)}&name=${encodeURIComponent(item.name || item.orderKey)}&yahooSymbol=${encodeURIComponent(item.yahooSymbol || "")}&category=${encodeURIComponent(item.category || "")}`
+            query: `symbol=${encodeURIComponent(item.orderKey || item.symbol)}&exchange=${encodeURIComponent(item.exchange || "NSE")}&name=${encodeURIComponent(item.name || item.orderKey)}&yahooSymbol=${encodeURIComponent(item.yahooSymbol || "")}&category=${encodeURIComponent(item.category || "")}`
         });
         const data = res.ok ? res.data : null;
         const d = data?.details || {};
@@ -5099,8 +5022,16 @@ async function fastExitPaperPosition(positionId, skipConfirmation = false) {
     const position = SESSION_VAULT.paperAutomationPositions.find(item => item.id === positionId);
     if (!position || position.status !== "OPEN") return;
     if (!skipConfirmation && !confirm(`FAST EXIT\n\nClose ${position.side} ${position.symbol} paper position now?`)) return;
-    const res = await fastApiRequest(`/automation/positions/${encodeURIComponent(positionId)}/exit`, {
-        method: "POST"
+    const res = await secureApiCall("fast_exit", {
+        method: "POST",
+        jsonBody: {
+            position_id: position.id,
+            symbol: position.symbol,
+            exchange: position.exchange,
+            side: String(position.side).toUpperCase() === "BUY" ? "SELL" : "BUY",
+            qty: Number(position.quantity),
+            mode: "PAPER"
+        }
     });
     if (!res.ok || !res.data?.success) {
         alert(res.data?.detail || "Paper-position fast exit failed.");
@@ -5118,15 +5049,14 @@ async function panicExitAllPositions() {
             cache: "no-store"
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
+        if (!res.ok || data.success !== true) {
             throw new Error(data.detail || data.message || "Kill-all request failed.");
         }
         const closedPaper = data.closedPaper || 0;
-        const closedLive = data.closedLive || 0;
-        if (closedPaper > 0 || closedLive > 0) {
-            alert(`Kill-all complete: ${closedPaper} paper position(s) and ${closedLive} live position(s) squared off.`);
+        if (closedPaper > 0) {
+            alert(`Kill-all complete: ${closedPaper} paper position(s) closed atomically. Live broker execution is disabled.`);
         } else {
-            alert("No open positions found.");
+            alert("No open paper positions found. Live broker execution is disabled.");
         }
     } catch (error) {
         console.error("[Kill All]:", error);
@@ -5138,12 +5068,20 @@ async function exitOpenPosition(posId, skipConfirmation = false) {
     if (isOrderDispatching) return;
     const pos = SESSION_VAULT.fastPositionsMap[posId];
     if (!pos || Number(pos.qty) === 0) return;
+    if (pos.source !== "PAPER") {
+        alert("Live broker exits are disabled. Close paper positions from the Paper Positions panel.");
+        return;
+    }
 
     const tsymUpper = String(pos.tsym || pos.token || "").toUpperCase();
     const orderKey = matchCanonicalOrderKeyFromTsym(tsymUpper) || tsymUpper.replace(/-EQ$|-FUT$/i, "");
     const exitSide = pos.qty > 0 ? "SELL" : "BUY";
     const exitQty = Math.abs(pos.qty);
-    const mode = LIVE_AUTO_TRADING_ENABLED ? "LIVE" : "PAPER";
+    const positionId = pos.position_id || pos.paperPositionId || pos.id;
+    if (!positionId || !pos.exchange) {
+        alert("Paper position is missing its server position ID or exchange; no exit request was sent.");
+        return;
+    }
 
     if (!skipConfirmation) {
         const ok = confirm(`[PROTECTED FAST EXIT (E84)]\n1. Cancel pending SL/TP orders\n2. Re-read net position & close remaining qty\n3. Verify net position = 0\n\nAsset: ${orderKey} (${pos.broker})\nSide: ${exitSide} | Qty: ${exitQty}\n— Confirm Fast Exit?`);
@@ -5158,15 +5096,20 @@ async function exitOpenPosition(posId, skipConfirmation = false) {
     }
 
     try {
-        const clientOrderId = `FEXIT_${Date.now()}_${crypto.getRandomValues(new Uint32Array(1))[0]}`;
         const res = await secureApiCall("fast_exit", {
             method: "POST",
-            headers: { "X-Client-Order-Id": clientOrderId },
-            jsonBody: { symbol: orderKey, exchange: pos.exchange, side: exitSide, qty: exitQty, mode }
+            jsonBody: {
+                position_id: positionId,
+                symbol: orderKey,
+                exchange: pos.exchange,
+                side: exitSide,
+                qty: exitQty,
+                mode: "PAPER"
+            }
         });
 
         if (res.ok && res.data?.success) {
-            recordAndSyncTradeLog(orderKey, exitSide, res.data.closedQty || exitQty, pos.broker, res.data.state, res.data.brokerOrderId || clientOrderId);
+            recordAndSyncTradeLog(orderKey, exitSide, res.data.closedQty || exitQty, pos.broker, res.data.state, positionId);
             if (statusBox) {
                 statusBox.className = "p-2 rounded-xl text-[10px] mono-font font-bold bg-[#00d09c]/15 border border-[#00d09c]/40 text-[#059669] block";
                 statusBox.textContent = `${res.data.state} • Cancelled SL/TP: ${res.data.cancelledOrdersCount || 0} • Net Zero Verified: ${res.data.netZeroVerified ? "YES" : "PENDING"}`;
@@ -5605,68 +5548,60 @@ function recordAndSyncTradeLog(symbol, side, qty, broker, status = "ACCEPTED", o
 }
 
 
-    async function saveCustomRelayUrlToCloud() {
+async function saveCustomRelayUrlToCloud() {
     const url = document.getElementById("settingCustomRelayUrl")?.value.trim() || "";
     const secret = document.getElementById("settingCustomRelaySecret")?.value.trim() || "";
     if (!url || !url.startsWith("https://")) {
-        alert("Please enter a valid https:// trycloudflare.com URL!");
+        alert("Please enter a valid https:// relay URL.");
         return;
     }
     if (secret && secret.length < 16) {
         alert("Relay Secret must be at least 16 characters!");
         return;
     }
-    const res = await secureApiCall("save_relay_url", {
-        method: "POST",
-        jsonBody: { customRelayUrl: url, customRelaySecret: secret }
-    });
-    const secInp = document.getElementById("settingCustomRelaySecret");
-    if (res.ok && secInp) secInp.value = "";
-
-    if (res.ok && res.data?.success) {
-        SESSION_VAULT.customRelayUrl = url;
-        const badge = document.getElementById("relayUrlStatusBadge");
-        if (badge) {
-            badge.textContent = "ACTIVE";
-            badge.className = "text-[8px] bg-[#00d09c]/20 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30";
-        }
-        const relayDot = document.getElementById("relayLiveDot");
-        const relayText = document.getElementById("relayLiveText");
-        if (relayDot) relayDot.className = "status-dot-green-1s shrink-0";
-        if (relayText) {
-            relayText.textContent = "LIVE";
-            relayText.className = "text-[8px] text-[#00d09c] font-mono";
-        }
-        applySettingsCredentialLock();
-        alert("✅ Local PC Relay URL & Secret saved securely!");
-    } else {
-        alert(res.data?.error || "Failed to save relay URL.");
+    SESSION_VAULT.customRelayUrl = "";
+    terminalPreferences.customRelayUrl = "";
+    await saveTerminalPreferences();
+    const secretInput = document.getElementById("settingCustomRelaySecret");
+    if (secretInput) secretInput.value = "";
+    const urlInput = document.getElementById("settingCustomRelayUrl");
+    if (urlInput) urlInput.value = "";
+    const badge = document.getElementById("relayUrlStatusBadge");
+    if (badge) {
+        badge.textContent = "SERVER CONFIG REQUIRED";
+        badge.className = "text-[8px] bg-amber-500/15 text-amber-700 px-1.5 py-0.2 rounded font-mono font-bold border border-amber-500/30";
     }
+    const relayDot = document.getElementById("relayLiveDot");
+    const relayText = document.getElementById("relayLiveText");
+    if (relayDot) relayDot.className = "status-dot-red-1s shrink-0";
+    if (relayText) {
+        relayText.textContent = "NOT CONNECTED";
+        relayText.className = "text-[8px] text-[#eb5b3c] font-mono";
+    }
+    alert("This browser-only relay setting is not connected to FastAPI. Configure the relay securely on the server; the URL and secret were not saved.");
 }
 async function clearCustomRelayUrlFromCloud() {
-    const res = await secureApiCall("save_relay_url", {
-        method: "POST",
-        jsonBody: { customRelayUrl: "" }
-    });
-    if (res.ok && res.data?.success) {
-        SESSION_VAULT.customRelayUrl = "";
-        const inp = document.getElementById("settingCustomRelayUrl");
-        if (inp) inp.value = "";
-        const badge = document.getElementById("relayUrlStatusBadge");
-        if (badge) {
-            badge.textContent = "UNSET";
-            badge.className = "text-[8px] bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded font-mono font-bold border border-slate-200";
-        }
-        const relayDot = document.getElementById("relayLiveDot");
-        const relayText = document.getElementById("relayLiveText");
-        if (relayDot) relayDot.className = "status-dot-red-1s shrink-0";
-        if (relayText) {
-            relayText.textContent = "LIVE";
-            relayText.className = "text-[8px] text-[#eb5b3c] font-mono";
-        }
-        applySettingsCredentialLock();
-        alert("Relay URL cleared.");
+    SESSION_VAULT.customRelayUrl = "";
+    terminalPreferences.customRelayUrl = "";
+    await saveTerminalPreferences();
+    const inp = document.getElementById("settingCustomRelayUrl");
+    if (inp) inp.value = "";
+    const secretInput = document.getElementById("settingCustomRelaySecret");
+    if (secretInput) secretInput.value = "";
+    const badge = document.getElementById("relayUrlStatusBadge");
+    if (badge) {
+        badge.textContent = "UNSET";
+        badge.className = "text-[8px] bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded font-mono font-bold border border-slate-200";
     }
+    const relayDot = document.getElementById("relayLiveDot");
+    const relayText = document.getElementById("relayLiveText");
+    if (relayDot) relayDot.className = "status-dot-red-1s shrink-0";
+    if (relayText) {
+        relayText.textContent = "NOT CONNECTED";
+        relayText.className = "text-[8px] text-[#eb5b3c] font-mono";
+    }
+    applySettingsCredentialLock();
+    alert("Relay URL and secret cleared from this browser.");
 }
 
 function updateBrokerConnectionDots(shoonyaLive, shoonyaLinked, coindcxLive, coindcxLinked) {
@@ -5776,8 +5711,9 @@ async function refreshBrokerVaultStatus() {
     if (!auth.currentUser) return;
     const res = await secureApiCall("get_broker_vault_status", { method: "GET" });
     if (res.ok && res.data?.success) {
-        SESSION_VAULT.shoonyaLinked = !!res.data.shoonyaLinked;
-        SESSION_VAULT.coindcxLinked = !!res.data.coindcxLinked;
+        const vaults = Array.isArray(res.data.vaults) ? res.data.vaults : [];
+        SESSION_VAULT.shoonyaLinked = vaults.some(vault => vault.broker === "SHOONYA" && vault.linked === true);
+        SESSION_VAULT.coindcxLinked = vaults.some(vault => vault.broker === "COINDCX" && vault.linked === true);
         updateVaultStatusBadges();
         updateBrokerConnectionDots(false, SESSION_VAULT.shoonyaLinked, false, SESSION_VAULT.coindcxLinked);
     } else {
@@ -5810,7 +5746,7 @@ function updateVaultStatusBadges() {
 
     applySettingsCredentialLock("shoonya", SESSION_VAULT.shoonyaLinked);
     applySettingsCredentialLock("coindcx", SESSION_VAULT.coindcxLinked);
-    applySettingsCredentialLock("relay", !!SESSION_VAULT.customRelayUrl);
+    applySettingsCredentialLock("relay", false);
 
     handleOrderSymbolChange();
 }
@@ -5821,7 +5757,7 @@ async function unlinkBrokerVault(brokerName) {
 
     const res = await secureApiCall("delete_broker_vault", {
         method: "POST",
-        jsonBody: { broker: brokerName }
+        query: `broker=${encodeURIComponent(brokerName)}`
     });
     if (res.ok && res.data?.success) {
         if (brokerName === "SHOONYA") {
@@ -5876,7 +5812,7 @@ async function saveShoonyaVaultToRamAndCloud() {
 
     const res = await secureApiCall("save_broker_vault", {
         method: "POST",
-        jsonBody: { broker: "SHOONYA", shoonyaUid, shoonyaToken }
+        jsonBody: { broker: "SHOONYA", payload: { shoonyaUid, shoonyaToken } }
     });
     if (res.ok && res.data?.success) {
         SESSION_VAULT.shoonyaLinked = true;
@@ -5903,7 +5839,7 @@ async function saveCoinDcxVaultToRamAndCloud() {
 
     const res = await secureApiCall("save_broker_vault", {
         method: "POST",
-        jsonBody: { broker: "COINDCX", coindcxKey, coindcxSecret }
+        jsonBody: { broker: "COINDCX", payload: { coindcxKey, coindcxSecret } }
     });
     if (res.ok && res.data?.success) {
         SESSION_VAULT.coindcxLinked = true;
@@ -6485,12 +6421,14 @@ function speakSelectedAssetAudioDigest() {
 async function translateClientSideFallback(text, targetLang) {
     if (!text || targetLang === "en") return text;
     try {
-        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text.slice(0, 450))}`;
-        const res = await fetch(url);
-        if (!res.ok) return text;
-        const data = await res.json();
-        const translated = Array.isArray(data?.[0]) ? data[0].map(x => x?.[0] || "").join("") : "";
-        return translated && translated.trim().toLowerCase() !== text.trim().toLowerCase() ? translated.trim() : text;
+        const response = await fastApiRequest("/news/translate", {
+            method: "POST",
+            body: { items: [{ title: text.slice(0, 450) }], target_langs: [targetLang], fields: ["title"] }
+        });
+        const translated = response.data?.items?.[0]?.[`title_${targetLang}`];
+        return response.ok && typeof translated === "string" && translated.trim()
+            ? translated.trim()
+            : text;
     } catch (e) {
         return text;
     }
@@ -6510,17 +6448,19 @@ async function setNewsDigestLanguage(langCode) {
     if (tl !== "en" && allFetchedNewsItems.length > 0) {
         const res = await secureApiCall("translate_text", {
             method: "POST",
-            jsonBody: { texts: allFetchedNewsItems.slice(0, 15).map(i => i.title), tl }
-        });
-        if (res.ok && Array.isArray(res.data?.translations)) {
-            res.data.translations.forEach((tr, idx) => {
-                if (allFetchedNewsItems[idx]) allFetchedNewsItems[idx].translatedTitle = tr;
-            });
-            if (res.data.serverTranslated === false) {
-                await Promise.all(allFetchedNewsItems.slice(0, 15).map(async (item, idx) => {
-                    item.translatedTitle = await translateClientSideFallback(item.title, tl);
-                }));
+            jsonBody: {
+                items: allFetchedNewsItems.slice(0, 15).map(item => ({ title: item.title })),
+                target_langs: [tl],
+                fields: ["title"]
             }
+        });
+        if (res.ok && Array.isArray(res.data?.items)) {
+            res.data.items.forEach((item, idx) => {
+                const translated = item[`title_${tl}`];
+                if (allFetchedNewsItems[idx] && typeof translated === "string") {
+                    allFetchedNewsItems[idx].translatedTitle = translated;
+                }
+            });
         }
     } else {
         allFetchedNewsItems.forEach(i => { delete i.translatedTitle; });
@@ -7034,6 +6974,11 @@ function bootArafTerminal() {
     loadLocalTerminalPreferences();
     loadLocalRiskConfig();
     void startSplashScreen();
+
+    document.getElementById("quickUnlockModal")?.classList.add("hidden");
+    document.getElementById("setupPinModal")?.classList.add("hidden");
+    document.getElementById("authKycModal")?.classList.add("hidden");
+    document.getElementById("subscriptionLockModal")?.classList.add("hidden");
 
     try {
         if ("serviceWorker" in navigator) {

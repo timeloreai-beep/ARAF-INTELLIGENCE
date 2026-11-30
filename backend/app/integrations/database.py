@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 from decimal import Decimal
+import math
 import uuid
 
 from sqlalchemy import DateTime, Numeric, func, select, text, update
@@ -1142,6 +1143,17 @@ class DatabaseHub:
             & (OrderRecord.client_order_id == client_order_id),
         )
 
+    async def list_user_orders(self, user_id: str, limit: int = 200) -> list[OrderRecord]:
+        if not 1 <= limit <= 500:
+            raise ValueError("order limit must be between 1 and 500")
+        statement = (
+            select(OrderRecord)
+            .where(OrderRecord.user_id == user_id)
+            .order_by(OrderRecord.created_at.desc())
+            .limit(limit)
+        )
+        return await self._get_many(statement, OrderRecord)
+
     async def get_risk_config(self, user_id: str) -> RiskConfig | None:
         return await self._get_one(RiskConfig, RiskConfig.user_id == user_id)
 
@@ -1205,6 +1217,101 @@ class DatabaseHub:
             .limit(200)
         )
         return await self._get_many(statement, PaperPosition)
+
+    async def list_open_user_paper_positions(self, user_id: str) -> list[PaperPosition]:
+        statement = (
+            select(PaperPosition)
+            .where(
+                (PaperPosition.user_id == user_id)
+                & (PaperPosition.status == "OPEN")
+            )
+            .order_by(PaperPosition.opened_at.asc())
+        )
+        return await self._get_many(statement, PaperPosition)
+
+    async def close_user_paper_positions_atomic(
+        self, user_id: str, exit_prices: dict[str, float]
+    ) -> int:
+        if any(
+            not math.isfinite(float(price)) or float(price) <= 0
+            for price in exit_prices.values()
+        ):
+            raise ValueError("Paper exit prices must be finite positive values")
+        sessions = self.sessions or self.backup_sessions
+        if sessions is None:
+            raise RuntimeError("No relational database is configured")
+
+        target = "backup" if sessions is self.sessions else "primary"
+        closed_at = datetime.now(timezone.utc)
+        async with sessions() as session:
+            async with session.begin():
+                result = await session.execute(
+                    select(PaperPosition)
+                    .where(
+                        (PaperPosition.user_id == user_id)
+                        & (PaperPosition.status == "OPEN")
+                    )
+                    .order_by(PaperPosition.id)
+                    .with_for_update()
+                )
+                positions = list(result.scalars().all())
+                if {position.id for position in positions} != set(exit_prices):
+                    raise RuntimeError("Open paper positions changed during kill-all")
+
+                for position in positions:
+                    exit_price = exit_prices[position.id]
+                    direction = 1 if position.side.upper() == "BUY" else -1
+                    realized_pnl = (
+                        (exit_price - float(position.entry_price))
+                        * float(position.quantity)
+                        * direction
+                    )
+                    position.status = "CLOSED"
+                    position.exit_price = exit_price
+                    position.realized_pnl = realized_pnl
+                    position.closed_at = closed_at
+                    position.exit_reason = "KILL_ALL"
+
+                    order_result = await session.execute(
+                        select(OrderRecord).where(
+                            (OrderRecord.user_id == user_id)
+                            & (OrderRecord.client_order_id == position.client_order_id)
+                        )
+                    )
+                    order = order_result.scalar_one_or_none()
+                    if order is not None:
+                        order.state = "PAPER_EXITED"
+                        order.updated_at = closed_at
+
+                if positions and self.sessions is not None and self.backup_sessions is not None:
+                    for position in positions:
+                        session.add(
+                            ReplicationOutbox(
+                                aggregate_type="PaperPosition",
+                                aggregate_id=f"{user_id}:{position.client_order_id}",
+                                target=target,
+                                status="pending",
+                                payload=_model_payload(position),
+                            )
+                        )
+                        order_result = await session.execute(
+                            select(OrderRecord).where(
+                                (OrderRecord.user_id == user_id)
+                                & (OrderRecord.client_order_id == position.client_order_id)
+                            )
+                        )
+                        order = order_result.scalar_one_or_none()
+                        if order is not None:
+                            session.add(
+                                ReplicationOutbox(
+                                    aggregate_type="OrderRecord",
+                                    aggregate_id=f"{user_id}:{position.client_order_id}",
+                                    target=target,
+                                    status="pending",
+                                    payload=_model_payload(order),
+                                )
+                            )
+        return len(positions)
 
     async def get_daily_paper_pnl_inr(
         self, user_id: str, start_at: datetime, end_at: datetime

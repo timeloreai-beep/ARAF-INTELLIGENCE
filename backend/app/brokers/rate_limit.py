@@ -35,41 +35,32 @@ class BrokerRateLimitBackoff:
                 return
             await asyncio.sleep(delay)
 
-    async def handle_response(self, response: httpx.Response, max_retries: int = 5) -> None:
+    async def handle_response(self, response: httpx.Response) -> None:
         if response.status_code not in {429, 503}:
             if response.is_success and time.monotonic() >= self._retry_at:
                 self._attempt = 0
                 self._retry_at = 0.0
             return
 
-        while self._attempt < max_retries:
-            self._attempt += 1
-            exponential = min(
-                self.base_seconds * (2 ** (self._attempt - 1)),
-                self.max_seconds,
-            )
-            delay = exponential + random.uniform(0.0, exponential * 0.2)
-            retry_after = self._retry_after_seconds(response)
-            if retry_after is not None:
-                delay = max(delay, retry_after)
-            self._retry_at = max(self._retry_at, time.monotonic() + delay)
-            self._logger.warning(
-                "%s returned HTTP %d; backing off for %.1fs (attempt %d)",
-                self.broker,
-                response.status_code,
-                delay,
-                self._attempt,
-            )
-            await self.wait_before_request()
-            try:
-                response.raise_for_status()
-                return
-            except httpx.HTTPStatusError:
-                if response.status_code not in {429, 503}:
-                    raise
-                # Still rate-limited, continue loop for another backoff
-
-        raise RuntimeError(f"{self.broker} API exceeded max retries ({max_retries}) after 429/503")
+        self._attempt += 1
+        exponential = min(
+            self.base_seconds * (2 ** (self._attempt - 1)),
+            self.max_seconds,
+        )
+        delay = exponential + random.uniform(0.0, exponential * 0.2)
+        retry_after = self._retry_after_seconds(response)
+        if retry_after is not None:
+            delay = max(delay, retry_after)
+        self._retry_at = max(self._retry_at, time.monotonic() + delay)
+        self._logger.warning(
+            "%s returned HTTP %d; backing off for %.1fs (attempt %d)",
+            self.broker,
+            response.status_code,
+            delay,
+            self._attempt,
+        )
+        await self.wait_before_request()
+        response.raise_for_status()
 
     @staticmethod
     def _retry_after_seconds(response: httpx.Response) -> float | None:

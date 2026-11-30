@@ -30,7 +30,6 @@ from .routers import (
     ghost_admin,
     greeks,
     health,
-    legacy,
     news,
     notifications,
     orders,
@@ -39,6 +38,7 @@ from .routers import (
     scanner,
     ai_guardian,
     ipo,
+    terminal,
 )
 from .dependencies import risk_guardian
 from .services.news import NewsEngine
@@ -505,7 +505,7 @@ app.add_middleware(
 app.include_router(feeds.router)
 app.include_router(ai_guardian.router)
 app.include_router(ipo.router)
-app.include_router(legacy.router)
+app.include_router(terminal.router)
 app.include_router(automation.router)
 app.include_router(auth.router)
 app.include_router(brokers.router)

@@ -66,15 +66,22 @@ class ShoonyaAdapter(BrokerAdapter):
         self,
         transport: AsyncBaseTransport | None = None,
         redis: RedisCache | None = None,
+        *,
+        api_key: str | None = None,
+        user_id: str | None = None,
+        password: str | None = None,
+        totp_secret: str | None = None,
+        vendor_code: str | None = None,
+        session_token: str | None = None,
     ) -> None:
         settings = get_settings()
         self.relay_url = settings.shoonya_relay_url
-        self.api_key = settings.shoonya_api_key
-        self.user_id = settings.shoonya_user_id
-        self.password = settings.shoonya_password
-        self.totp_secret = settings.shoonya_totp_secret
-        self.vendor_code = settings.shoonya_vendor_code
-        self.session_token: str | None = None
+        self.api_key = api_key if api_key is not None else settings.shoonya_api_key
+        self.user_id = user_id if user_id is not None else settings.shoonya_user_id
+        self.password = password if password is not None else settings.shoonya_password
+        self.totp_secret = totp_secret if totp_secret is not None else settings.shoonya_totp_secret
+        self.vendor_code = vendor_code if vendor_code is not None else settings.shoonya_vendor_code
+        self.session_token = session_token
         self.transport = transport
         self.redis = redis
         self._reconnect_state = ReconnectState.IDLE
@@ -202,7 +209,7 @@ class ShoonyaAdapter(BrokerAdapter):
                 data={"jData": json.dumps(payload)},
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
-        await self.rate_limit_backoff.handle_response(response, max_retries=3)
+        await self.rate_limit_backoff.handle_response(response)
         data = response.json()
         if not isinstance(data, dict):
             raise RuntimeError("Shoonya returned an invalid authentication response")
@@ -316,7 +323,7 @@ class ShoonyaAdapter(BrokerAdapter):
             async with httpx.AsyncClient(timeout=20, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(url)
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
             payload = response.content
             if not payload or len(payload) > 25 * 1024 * 1024:
                 raise RuntimeError("Shoonya option master has an invalid size")
@@ -504,6 +511,38 @@ class ShoonyaAdapter(BrokerAdapter):
             raise ValueError("Shoonya returned an invalid positions response")
         return data
 
+    async def get_holdings(self) -> list[dict[str, Any]]:
+        if not self.session_token or self._session_invalidated:
+            if self._session_invalidated:
+                await self.smart_reconnect()
+            else:
+                await self.login()
+        payload = json.dumps({"uid": self.user_id, "actid": self.user_id})
+        data = await self._session_post("Holdings", payload)
+        if isinstance(data, dict):
+            if data.get("stat") != "Ok":
+                raise RuntimeError("Shoonya holdings request failed")
+            data = data.get("values", [])
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError("Shoonya returned an invalid holdings response")
+        return data
+
+    async def get_order_book(self) -> list[dict[str, Any]]:
+        if not self.session_token or self._session_invalidated:
+            if self._session_invalidated:
+                await self.smart_reconnect()
+            else:
+                await self.login()
+        payload = json.dumps({"uid": self.user_id, "actid": self.user_id})
+        data = await self._session_post("OrderBook", payload)
+        if isinstance(data, dict):
+            if data.get("stat") != "Ok":
+                raise RuntimeError("Shoonya order book request failed")
+            data = data.get("values", [])
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError("Shoonya returned an invalid order book response")
+        return data
+
     async def get_balance(self) -> dict[str, Any]:
         """Get Shoonya account balance/limits."""
         if not self.session_token or self._session_invalidated:
@@ -547,7 +586,7 @@ class ShoonyaAdapter(BrokerAdapter):
                     f"{self.BASE_URL}/{endpoint}",
                     data={"jData": payload, "jKey": self.session_token or ""},
                 )
-            await self.rate_limit_backoff.handle_response(response, max_retries=3)
+            await self.rate_limit_backoff.handle_response(response)
             data = response.json()
             message = str(data.get("emsg", "")).lower() if isinstance(data, dict) else ""
             if (

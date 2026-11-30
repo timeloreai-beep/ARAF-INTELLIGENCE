@@ -360,6 +360,11 @@ class ShoonyaFeedWorker(FeedWorker):
         self._user_id = user_id
         self._session_token = session_token
 
+    def clear_session(self, user_id: str) -> None:
+        if self._user_id == user_id:
+            self._user_id = None
+            self._session_token = None
+
     async def _run(self) -> None:
         await self._notify_status(True)
         logger.info("Shoonya poller started: %d symbols (%.1fs interval) - REST GetQuotes only", len(self.symbols), self._poll_interval)
@@ -530,6 +535,10 @@ class PriceFeedManager:
         """Set Shoonya session for authenticated polling."""
         if self._shoonya_worker:
             self._shoonya_worker.set_session(user_id, session_token)
+
+    def clear_shoonya_session(self, user_id: str) -> None:
+        if self._shoonya_worker:
+            self._shoonya_worker.clear_session(user_id)
 
     async def stop(self) -> None:
         if not self._running:

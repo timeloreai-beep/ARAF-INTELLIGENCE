@@ -104,6 +104,12 @@ class FastExitRequest(BaseModel):
     position_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class OrderReconcileRequest(BaseModel):
+    broker: Literal["SHOONYA", "COINDCX"]
+    brokerOrderId: str = Field(default="", max_length=128)
+    clientOrderId: str = Field(default="", max_length=64)
+
+
 class GreeksRequest(BaseModel):
     spot: float = Field(gt=0)
     strike: float = Field(gt=0)

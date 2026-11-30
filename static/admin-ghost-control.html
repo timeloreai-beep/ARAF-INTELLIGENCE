@@ -13,9 +13,9 @@
         .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
         .pill { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; text-transform: uppercase; }
-        .pill.healthy { background: #059669/20; color: #059669; border: 1px solid #059669; }
-        .pill.warning { background: #d97706/20; color: #d97706; border: 1px solid #d97706; }
-        .pill.critical { background: #b91c1c/20; color: #b91c1c; border: 1px solid #b91c1c; }
+        .pill.healthy { background: rgba(5, 150, 105, .2); color: #34d399; border: 1px solid #059669; }
+        .pill.warning { background: rgba(217, 119, 6, .2); color: #fbbf24; border: 1px solid #d97706; }
+        .pill.critical { background: rgba(185, 28, 28, .2); color: #f87171; border: 1px solid #b91c1c; }
         .pill.unknown { background: #6b7280/20; color: #6b7280; border: 1px solid #6b7280; }
         .status-dot { width: 10px; height: 10px; border-radius: 50; margin-right: 8px; flex-shrink: 0; }
         .status-dot.healthy { background: #10b981; box-shadow: 0 0 6px #10b981; }
@@ -30,6 +30,12 @@
 <body>
     <h1>ARAF System Health Cockpit</h1>
     <p class="muted" style="color: #94a3b8;">Institutional System Monitoring • Real-time Status</p>
+    <form id="admin-login-form" class="card">
+        <label for="admin-password">Admin password</label>
+        <input id="admin-password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+        <span id="auth-status" role="status">Sign in to load protected system status.</span>
+    </form>
 
     <div class="divider"></div>
 
@@ -114,7 +120,7 @@
             <div class="pill unknown" id="coindcx">—</div>
         </div>
         <div class="row">
-            <span class="title-small">Binance WS</span>
+            <span class="title-small">FastAPI Price Feed</span>
             <div class="pill unknown" id="binance">—</div>
         </div>
     </div>
@@ -124,7 +130,7 @@
     <h2>System Endpoints</h2>
     <div class="grid">
         <div class="row">
-            <span class="title-small">/health Robot</span>
+            <span class="title-small">FastAPI Backend</span>
             <div class="pill healthy" id="health-robot">✓ Healthy</div>
         </div>
         <div class="row">
@@ -134,6 +140,10 @@
         <div class="row">
             <span class="title-small">Redis</span>
             <div class="pill unknown" id="redis">—</div>
+        </div>
+        <div class="row">
+            <span class="title-small">Price Feed Workers</span>
+            <div class="pill unknown" id="price-feed">—</div>
         </div>
         <div class="row">
             <span class="title-small">PostgreSQL</span>
@@ -151,49 +161,70 @@
         // Real-time health status updates
         const UPDATE_INTERVAL = 30000; // 30 seconds
 
+        // Admin auth token for API requests
+        const tokenKey = "ARAF_GHOST_ADMIN_TOKEN";
+        const tokenExpiresKey = "ARAF_GHOST_ADMIN_EXPIRES";
+        let token = sessionStorage.getItem(tokenKey) || "";
+        let tokenExpires = Number(sessionStorage.getItem(tokenExpiresKey) || 0);
+
+        function fetchAuth(url, init = {}) {
+            const headers = { ...(init.headers || {}) };
+            if (token) headers.Authorization = `Bearer ${token}`;
+            return fetch(url, { ...init, headers });
+        }
+
+        function setPill(elementId, status, label = status) {
+            const element = document.getElementById(elementId);
+            if (!element) return;
+            const value = String(status || "unknown").toLowerCase();
+            const style = value.includes("error") || value.includes("offline") || value.includes("not_configured")
+                    ? "critical"
+                    : value.includes("warning") || value.includes("partial") || value.includes("degraded")
+                        ? "warning"
+                        : value.includes("healthy") || value.includes("configured") || value === "active"
+                            ? "healthy"
+                            : "unknown";
+            element.className = `pill ${style}`;
+            element.textContent = String(label || status || "Unknown").replace(/_/g, " ");
+        }
+
         function updateHealthCockpit() {
-            fetch('/health')
+            if (!token || tokenExpires <= Date.now()) {
+                document.getElementById('auth-status').textContent = 'Sign in to view protected system status.';
+                return;
+            }
+            fetchAuth('/admin/ghost/health')
                 .then(r => r.json())
                 .then(data => {
                     const now = new Date();
                     document.getElementById('last-updated').textContent =
                         now.toLocaleTimeString('en-IN', { hour12: false });
 
-                    // Update /health robot status
-                    const healthDot = document.getElementById('health-robot');
-                    if (data.services.some(s => s.name.includes('Render'))) {
-                        healthDot.className = 'pill healthy';
-                        healthDot.textContent = '✓ Connected';
-                    } else {
-                        healthDot.className = 'pill unknown';
-                        healthDot.textContent = '? Offline';
-                    }
-
-                    // Update MongoDB
-                    const mongoStatus = data.services.find(s => s.name.includes('mongodb'));
-                    const mongoDot = document.getElementById('mongodb');
-                    if (mongoStatus) {
-                        mongoDot.className = 'pill ' + (mongoStatus.status.includes('healthy') ? 'healthy' : 'critical');
-                        mongoDot.textContent = mongoStatus.status.replace(/_/g, ' ');
-                    }
-
-                    // Update Redis
-                    const redisStatus = data.services.find(s => s.name.includes('upstash'));
-                    const redisDot = document.getElementById('redis');
-                    if (redisStatus) {
-                        redisDot.className = 'pill ' + (redisStatus.status.includes('healthy') ? 'healthy' : 'critical');
-                        redisDot.textContent = redisStatus.status.replace(/_/g, ' ');
-                    }
+                    const service = name => data.services.find(item => item.name === name)?.status || 'unknown';
+                    setPill('health-robot', service('backend_ram'), service('backend_ram'));
+                    setPill('mongodb', service('mongodb_atlas'));
+                    setPill('redis', service('upstash_redis'));
+                    setPill('postgres', service('supabase_postgres'));
+                    const providerNames = Object.keys(data.news_providers || {});
+                    providerNames.slice(0, 3).forEach((name, i) => setPill(`news-${i + 1}`, data.news_providers[name] ? 'healthy' : 'not_configured', `${name}: ${data.news_providers[name] ? 'ON' : 'OFF'}`));
+                    const shoonya = service('shoonya');
+                    const coindcx = service('coindcx');
+                    setPill('shoonya', shoonya);
+                    setPill('coindcx', coindcx);
+                    setPill('gemini-ai', data.news_providers?.gemini ? 'healthy' : 'not_configured', data.news_providers?.gemini ? 'Configured' : 'Not configured');
                 })
                 .catch(() => {
                     document.getElementById('last-updated').textContent = 'Error';
+                    setPill('health-robot', 'error', 'Health API unavailable');
                 });
 
-            // Fetch system status from backend
-            fetch('/api/admin/control')
-                .then(r => r.json())
+            fetchAuth('/admin/ghost/control')
+                .then(r => {
+                    if (!r.ok) throw new Error(`Admin control request failed (${r.status})`);
+                    return r.json();
+                })
                 .then(data => {
-                    // Quant confluence - using master_statuses.araf from /api/admin/control JSON
+                    // Quant confluence - using master_statuses.araf from the local admin control API.
                     const qc = document.getElementById('quant-confluence');
                     qc.className = 'pill ' + (data.master_statuses && data.master_statuses.araf ? 'healthy' : 'critical');
                     qc.textContent = data.master_statuses && data.master_statuses.araf ? 'Active' : 'Disabled';
@@ -204,7 +235,7 @@
                     qa.className = 'pill ' + (paperAutomationEnabled ? 'healthy' : 'warning');
                     qa.textContent = paperAutomationEnabled ? 'Enabled • Paper only' : 'Disabled';
 
-                    // Risk status - using global_kill_switch from /api/admin/control JSON
+                    // Risk status - using global_kill_switch from the local admin control API.
                     const qr = document.getElementById('quant-risk');
                     qr.className = 'pill ' + (data.global_kill_switch ? 'critical' : 'healthy');
                     qr.textContent = data.global_kill_switch ? 'Kill Sw: ON' : 'Kill Sw: OFF';
@@ -230,61 +261,56 @@
                         }
                     });
                 })
-                .catch(() => {});
+                .catch(() => {
+                    ['quant-confluence', 'quant-auto-trade', 'quant-risk'].forEach(id =>
+                        setPill(id, 'error', 'Control API unavailable'));
+                    [
+                        'master-araf',
+                        'master-aahil',
+                        'master-auto-indian',
+                        'master-auto-crypto',
+                        'master-manual-mother',
+                        'master-manual-father'
+                    ].forEach(id => setPill(id, 'error', 'Control API unavailable'));
+                });
 
-            // News providers and Gemini
-            fetch('/health')
-                .then(r => r.json())
-                .then(data => {
-                    const newsProviders = data.news_providers || {};
-                    const providerNames = Object.keys(newsProviders);
-                    providerNames.forEach((name, i) => {
-                        const dot = document.getElementById('news-' + (i + 1));
-                        if (newsProviders[name]) {
-                            dot.className = 'pill healthy';
-                            dot.textContent = 'ON';
-                        } else {
-                            dot.className = 'pill critical';
-                            dot.textContent = 'OFF';
-                        }
-                    });
-
-                    // Gemini AI
-                    const geminiService = data.services.find(s => s.name.includes('gemini'));
-                    const geminiDot = document.getElementById('gemini-ai');
-                    if (geminiService) {
-                        geminiDot.className = 'pill healthy';
-                        geminiDot.textContent = 'Active';
-                    } else {
-                        geminiDot.className = 'pill critical';
-                        geminiDot.textContent = 'Inactive';
-                    }
+            fetchAuth('/feeds/health')
+                .then(r => {
+                    if (!r.ok) throw new Error(`Feed health request failed (${r.status})`);
+                    return r.json();
                 })
-                .catch(() => {});
-
-            // Broker feeds
-            fetch('/health')
-                .then(r => r.json())
                 .then(data => {
-                    // Shoonya: check services array by name key from /health JSON
-                    const shoongaService = data.services.find(s => s.name === 'shoonya');
-                    const sd = document.getElementById('shoonya');
-                    sd.className = 'pill ' + (shoongaService && shoongaService.status === 'configured' ? 'healthy' : 'critical');
-                    sd.textContent = shoongaService && shoongaService.status === 'configured' ? 'Configured' : 'Not Configured';
-
-                    // CoinDCX: check services array by name key from /health JSON
-                    const coindcxService = data.services.find(s => s.name === 'coindcx');
-                    const cd = document.getElementById('coindcx');
-                    cd.className = 'pill ' + (coindcxService && coindcxService.status === 'configured' ? 'healthy' : 'critical');
-                    cd.textContent = coindcxService && coindcxService.status === 'configured' ? 'Configured' : 'Not Configured';
-
-                    // Binance WS: use live_trading_enabled from /health response, not settings module
-                    const bd = document.getElementById('binance');
-                    bd.className = 'pill ' + (data.live_trading_enabled ? 'healthy' : 'critical');
-                    bd.textContent = data.live_trading_enabled ? 'WS Active' : 'WS Idle';
+                    const workers = Object.values(data.workers || {});
+                    const active = workers.filter(worker => worker.connected === true).length;
+                    setPill('binance', workers.length && active === workers.length ? 'healthy' : 'warning', `${active}/${workers.length} active`);
                 })
-                .catch(() => {});
+                .catch(() => setPill('binance', 'error', 'Feed health unavailable'));
         }
+
+        document.getElementById('admin-login-form').addEventListener('submit', async event => {
+            event.preventDefault();
+            const passwordInput = document.getElementById('admin-password');
+            try {
+                const response = await fetch('/admin/ghost/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: passwordInput.value }),
+                    cache: 'no-store'
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok || !data.access_token) throw new Error(data.detail || 'Admin sign-in failed.');
+                token = data.access_token;
+                tokenExpires = Date.now() + Number(data.expires_in || 900) * 1000;
+                sessionStorage.setItem(tokenKey, token);
+                sessionStorage.setItem(tokenExpiresKey, String(tokenExpires));
+                document.getElementById('auth-status').textContent = 'Signed in; status refreshes every 30 seconds.';
+                passwordInput.value = '';
+                updateHealthCockpit();
+            } catch (error) {
+                passwordInput.value = '';
+                document.getElementById('auth-status').textContent = error.message;
+            }
+        });
 
         // Initial load and periodic refresh
         updateHealthCockpit();

@@ -341,8 +341,8 @@ async def save_broker_vault(
         raise HTTPException(status_code=400, detail="Invalid vault payload") from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.warning("Broker vault save failed: %s", type(exc).__name__)
+    except (SQLAlchemyError, PyMongoError, OSError, TimeoutError) as exc:
+        logger.exception("Broker vault save failed")
         raise HTTPException(status_code=503, detail="Could not save broker vault") from exc
 
 
@@ -388,6 +388,17 @@ async def delete_broker_vault(
     database = request.app.state.database
     if not database.enabled:
         raise HTTPException(status_code=503, detail="Vault storage unavailable")
+    if broker == "SHOONYA":
+        redis = request.app.state.redis
+        if redis.enabled:
+            try:
+                await redis.delete(f"broker:session:shoonya:{subject}")
+            except RedisError as exc:
+                logger.exception("Could not clear Shoonya session cache during unlink")
+                raise HTTPException(status_code=503, detail="Shoonya session cache unavailable") from exc
+        price_feed_manager = getattr(request.app.state, "price_feed_manager", None)
+        if price_feed_manager is not None:
+            price_feed_manager.clear_shoonya_session(subject)
     status = await database.delete_broker_vault(subject, broker)
     if not status.primary_applied and not status.backup_applied:
         raise HTTPException(status_code=503, detail="Failed to delete broker vault")
@@ -428,20 +439,23 @@ async def shoonya_auto_login(
         raise HTTPException(status_code=404, detail="Shoonya vault not configured")
     try:
         decrypted = decrypt_broker_session(vault.encrypted_payload)
-        vault_data = eval(decrypted) if isinstance(decrypted, str) else decrypted
-    except Exception as exc:
+        vault_data = ast.literal_eval(decrypted) if isinstance(decrypted, str) else decrypted
+    except (SyntaxError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=500, detail="Failed to decrypt vault") from exc
+    if not isinstance(vault_data, dict):
+        raise HTTPException(status_code=500, detail="Stored Shoonya vault is invalid")
     redis = request.app.state.redis
     if not redis.enabled:
         raise HTTPException(status_code=503, detail="Broker session storage unavailable")
-    adapter = ShoonyaAdapter(redis=redis)
-    # Use credentials from vault if available
-    if vault_data.get("shoonyaPwd") and vault_data.get("shoonyaFactor2"):
-        adapter.user_id = vault_data.get("shoonyaUid", adapter.user_id)
-        adapter.password = vault_data.get("shoonyaPwd")
-        adapter.factor2 = vault_data.get("shoonyaFactor2")
-        adapter.vendor_code = vault_data.get("shoonyaVendorCode", adapter.vendor_code)
-        adapter.api_key = vault_data.get("shoonyaApiKey", adapter.api_key)
+    adapter = ShoonyaAdapter(
+        redis=redis,
+        user_id=vault_data.get("shoonyaUid") or None,
+        password=vault_data.get("shoonyaPwd") or None,
+        totp_secret=vault_data.get("shoonyaFactor2") or None,
+        vendor_code=vault_data.get("shoonyaVendorCode") or None,
+        api_key=vault_data.get("shoonyaApiKey") or None,
+        session_token=vault_data.get("shoonyaToken") or None,
+    )
     try:
         data = await adapter.login()
         if not adapter.session_token:
@@ -480,14 +494,37 @@ async def shoonya_auto_login(
 
 async def _shoonya_adapter(request: Request, subject: str) -> ShoonyaAdapter:
     redis = request.app.state.redis
+    database = request.app.state.database
     adapter = ShoonyaAdapter(redis=redis)
+    if database.enabled:
+        try:
+            vault = await database.get_broker_vault(subject, "SHOONYA")
+        except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+            logger.exception("Could not load Shoonya credentials from the user vault")
+            raise HTTPException(status_code=503, detail="Shoonya credential vault unavailable") from exc
+        if vault:
+            try:
+                vault_data = ast.literal_eval(decrypt_broker_session(vault.encrypted_payload))
+            except (SyntaxError, ValueError, TypeError) as exc:
+                raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid") from exc
+            if not isinstance(vault_data, dict):
+                raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid")
+            adapter = ShoonyaAdapter(
+                redis=redis,
+                user_id=vault_data.get("shoonyaUid") or None,
+                password=vault_data.get("shoonyaPwd") or None,
+                totp_secret=vault_data.get("shoonyaFactor2") or None,
+                vendor_code=vault_data.get("shoonyaVendorCode") or None,
+                api_key=vault_data.get("shoonyaApiKey") or None,
+                session_token=vault_data.get("shoonyaToken") or None,
+            )
     if not redis.enabled:
         return adapter
     try:
         cached = await redis.get_json(f"broker:session:shoonya:{subject}")
     except (RedisError, ValueError) as exc:
-        logger.warning("Could not read Shoonya session cache: %s", type(exc).__name__)
-        return adapter
+        logger.exception("Could not read Shoonya session cache")
+        raise HTTPException(status_code=503, detail="Shoonya session cache unavailable") from exc
     if (
         isinstance(cached, dict)
         and cached.get("user_id") == adapter.user_id
@@ -770,17 +807,8 @@ async def get_shoonya_balance(
     redis = request.app.state.redis
     if not redis.enabled:
         raise HTTPException(status_code=503, detail="Broker session storage unavailable")
-    adapter = ShoonyaAdapter(redis=redis)
     try:
-        # Try to restore session from cache
-        cached = await redis.get_json(f"broker:session:shoonya:{subject}")
-        if (
-            isinstance(cached, dict)
-            and cached.get("user_id") == adapter.user_id
-            and isinstance(cached.get("session_token"), str)
-        ):
-            adapter.session_token = _decrypt_broker_session(cached["session_token"])
-        
+        adapter = await _shoonya_adapter(request, subject)
         balance = await adapter.get_balance()
         await _cache_shoonya_session(request, subject, adapter)
     except RuntimeError as exc:
@@ -821,3 +849,181 @@ async def get_coindcx_balance(
         "read_only": True,
         "balance": balance,
     }
+
+
+@router.get("/positions")
+async def broker_positions(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    await _require_approved_broker_user(request, subject)
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Broker position storage is unavailable")
+
+    positions = []
+    for broker in ("SHOONYA", "COINDCX"):
+        try:
+            vault = await database.get_broker_vault(subject, broker)
+        except (SQLAlchemyError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail="Broker vault lookup failed") from exc
+        if not vault:
+            continue
+        try:
+            if broker == "SHOONYA":
+                adapter = await _shoonya_adapter(request, subject)
+                rows = await adapter.get_positions()
+                await _cache_shoonya_session(request, subject, adapter)
+            else:
+                adapter = await _coindcx_adapter(request, subject)
+                rows = await adapter.get_positions()
+            persistence = await _persist_positions(request, subject, broker, rows)
+            if persistence.get("postgres", {}).get("health") not in {"healthy", "not_configured"}:
+                raise RuntimeError(f"{broker} position snapshot persistence is incomplete")
+        except HTTPException:
+            raise
+        except (RuntimeError, ValueError, TypeError, httpx.HTTPError, SQLAlchemyError) as exc:
+            logger.exception("%s position synchronization failed", broker)
+            raise HTTPException(status_code=502, detail=f"{broker} positions are unavailable") from exc
+
+        for index, row in enumerate(rows):
+            normalized = _normalize_position(row, broker)
+            signed_quantity = normalized["quantity"] * (
+                -1 if normalized["side"] == "SHORT" else 1
+            )
+            token = str(row.get("token") or row.get("instrument_token") or "")
+            tsym = str(row.get("tsym") or row.get("pair") or row.get("symbol") or token)
+            positions.append({
+                "id": f"{broker}:{token or tsym}:{index}",
+                "broker": broker,
+                "symbol": normalized["symbol"],
+                "exchange": normalized["exchange"],
+                "tsym": tsym,
+                "token": token,
+                "qty": signed_quantity,
+                "avgPrice": normalized["average_price"] or 0,
+                "upnl": normalized["unrealized_pnl"],
+                "rpnl": normalized["realized_pnl"],
+                "quoteCurrency": "USDT" if broker == "COINDCX" else "INR",
+                "source": "BROKER_READ_ONLY",
+            })
+    return {"success": True, "positions": positions, "read_only": True}
+
+
+@router.get("/holdings")
+async def broker_holdings(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    await _require_approved_broker_user(request, subject)
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Broker vault storage is unavailable")
+    vault = await database.get_broker_vault(subject, "SHOONYA")
+    shoonya_holdings = []
+    if vault:
+        try:
+            adapter = await _shoonya_adapter(request, subject)
+            rows = await adapter.get_holdings()
+            await _cache_shoonya_session(request, subject, adapter)
+        except (RuntimeError, ValueError, httpx.HTTPError, SQLAlchemyError) as exc:
+            raise HTTPException(status_code=502, detail="Shoonya holdings are unavailable") from exc
+        for row in rows:
+            try:
+                quantity = float(row.get("holdqty", row.get("quantity", 0)) or 0)
+                average = float(row.get("upldprc", row.get("average_price", 0)) or 0)
+                price = float(row.get("lp", row.get("last_price", average)) or average)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=502, detail="Shoonya returned invalid holdings") from exc
+            if not all(math.isfinite(value) for value in (quantity, average, price)):
+                raise HTTPException(status_code=502, detail="Shoonya returned invalid holdings")
+            symbol = str(row.get("tsym") or row.get("symbol") or "")
+            shoonya_holdings.append({
+                "symbol": symbol,
+                "qty": quantity,
+                "avgPrice": average,
+                "currentVal": price * quantity,
+                "totalReturnVal": (price - average) * quantity,
+            })
+    coindcx_vault = await database.get_broker_vault(subject, "COINDCX")
+    return {
+        "success": True,
+        "shoonya": shoonya_holdings,
+        "coindcx": [],
+        "coindcx_supported": False,
+        "read_only": True,
+        "note": "CoinDCX futures positions are exposed separately from spot holdings",
+        "coindcx_linked": coindcx_vault is not None,
+    }
+
+
+@router.get("/orders")
+async def broker_orders(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Paper order ledger is unavailable")
+    try:
+        orders = await database.list_user_orders(subject)
+    except (RuntimeError, SQLAlchemyError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Paper order ledger is unavailable") from exc
+    pending = []
+    for order in orders:
+        if order.state.upper() not in {"PENDING", "ACCEPTED", "OPEN", "UNKNOWN"}:
+            continue
+        pending.append({
+            "id": order.client_order_id,
+            "clientOrderId": order.client_order_id,
+            "broker": "COINDCX" if order.exchange == "COINDCX" else "SHOONYA",
+            "symbol": order.symbol,
+            "side": order.side,
+            "qty": float(order.quantity),
+            "price": float(order.entry_price or 0),
+            "status": order.state,
+            "mode": order.mode,
+        })
+    return {"success": True, "pending": pending, "source": "PAPER_LEDGER"}
+
+
+@router.get("/balances")
+async def broker_balances(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict:
+    await _require_approved_broker_user(request, subject)
+    database = request.app.state.database
+    if not database.enabled:
+        raise HTTPException(status_code=503, detail="Broker vault storage is unavailable")
+    shoonya_vault = await database.get_broker_vault(subject, "SHOONYA")
+    coindcx_vault = await database.get_broker_vault(subject, "COINDCX")
+    shoonya = {"linked": shoonya_vault is not None, "status": "UNAVAILABLE", "cash": 0}
+    coindcx = {
+        "linked": coindcx_vault is not None,
+        "status": "UNAVAILABLE",
+        "usdtBalance": 0,
+        "inrBalance": 0,
+    }
+    if shoonya_vault:
+        adapter = await _shoonya_adapter(request, subject)
+        try:
+            balance = await adapter.get_balance()
+            shoonya.update(balance)
+        except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+            raise HTTPException(status_code=502, detail="Shoonya balance is unavailable") from exc
+    if coindcx_vault:
+        adapter = await _coindcx_adapter(request, subject)
+        try:
+            balance = await adapter.get_balance()
+            coindcx.update({
+                "status": "LIVE",
+                "usdtBalance": (
+                    float(balance.get("spot_wallet_usdt", 0) or 0)
+                    + float(balance.get("futures_wallet_usdt", 0) or 0)
+                ),
+                "inrBalance": float(balance.get("inr_deposit", 0) or 0),
+            })
+        except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+            raise HTTPException(status_code=502, detail="CoinDCX balance is unavailable") from exc
+    return {"success": True, "shoonya": shoonya, "coindcx": coindcx, "read_only": True}
