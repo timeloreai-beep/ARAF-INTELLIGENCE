@@ -36,59 +36,24 @@
     <div id="splashBackendStatus" class="absolute bottom-7 rounded-full bg-slate-950/75 px-4 py-2 text-[10px] font-mono text-white">Connecting to secure backend…</div>
 </div>  
 
-<div id="quickUnlockModal" class="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-md flex items-center justify-center p-4 hidden">
-    <div class="groww-card w-full max-w-sm p-6 space-y-4 shadow-2xl text-center relative bg-white">
-        <button type="button" onclick="handleSwitchAccountOrDevice()" title="Back to Login" class="absolute top-3.5 left-3.5 text-slate-500 hover:text-[#00d09c] p-1 text-xs active:scale-95 transition flex items-center space-x-1">
-            <i class="fa-solid fa-arrow-left"></i> <span class="text-[9.5px] font-mono font-bold">Login</span>
+<div id="masterPasswordModal" role="dialog" aria-modal="true" aria-labelledby="masterPasswordTitle" class="fixed inset-0 z-[10000] flex items-center justify-center bg-[#080b12] p-5 text-white">
+    <form id="masterPasswordForm" class="w-full max-w-sm space-y-6 rounded-3xl border border-white/10 bg-[#111722] p-7 shadow-2xl" onsubmit="handleMasterPasswordUnlock(event)">
+        <div class="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-400/30 bg-emerald-400/10 text-emerald-300">
+            <i class="fa-solid fa-shield-halved text-2xl"></i>
+        </div>
+        <div class="space-y-1 text-center">
+            <h1 id="masterPasswordTitle" class="text-xl font-extrabold tracking-tight">Master Password / Access PIN</h1>
+            <p class="text-xs text-slate-400">Enter your credentials to unlock the terminal.</p>
+        </div>
+        <div class="space-y-2">
+            <label for="masterPasswordInput" class="text-xs font-semibold text-slate-300">Master Password / Access PIN</label>
+            <input id="masterPasswordInput" name="password" type="password" autocomplete="current-password" required class="w-full rounded-xl border border-slate-700 bg-[#090e17] px-4 py-3 text-sm text-white outline-none transition focus:border-emerald-400" placeholder="Enter master password">
+        </div>
+        <p id="masterPasswordError" role="status" aria-live="polite" class="hidden text-center text-xs text-rose-300"></p>
+        <button id="masterPasswordSubmit" type="submit" class="w-full rounded-xl bg-emerald-400 py-3 text-sm font-extrabold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60">
+            Unlock Terminal
         </button>
-        <button type="button" onclick="dismissQuickUnlockModal()" class="absolute top-3.5 right-3.5 text-slate-500 hover:text-slate-900 p-1 text-sm"><i class="fa-solid fa-xmark"></i></button>
-        
-        <div class="w-14 h-14 rounded-2xl bg-[#00d09c]/10 border border-[#00d09c]/30 text-[#00d09c] flex items-center justify-center mx-auto text-2xl shadow-inner mt-2">
-            <i class="fa-solid fa-fingerprint animate-pulse"></i>
-        </div>
-        <h3 class="text-base font-black text-slate-900 tracking-tight heading-font" id="unlockWelcomeTitle">Welcome Back</h3>
-        <p class="text-[10.5px] text-slate-500 font-mono">Unlock App with Server-Verified 6-Digit PIN</p>
-        <div class="flex justify-center my-2">
-            <input type="password" id="pinDigitInput" maxlength="6" inputmode="numeric" autofocus oninput="if(this.value.length === 6) handlePinSubmitUnlock()" placeholder="• • • • • •" class="w-48 bg-slate-100 border-2 border-[#00d09c]/40 rounded-2xl py-2.5 text-center text-xl font-black text-slate-900 tracking-[0.4em] mono-font focus:outline-none focus:border-[#00d09c] shadow-inner">
-        </div>
-        <div id="unlockErrorMsg" class="hidden text-[10px] font-bold text-[#eb5b3c] font-mono"></div>
-        <div class="space-y-2 pt-1">
-            <button onclick="handlePinSubmitUnlock()" id="btnSubmitUnlock" class="w-full groww-btn-green py-3 rounded-xl text-xs active:scale-95 transition shadow-lg flex items-center justify-center space-x-1.5">
-                <i class="fa-solid fa-lock-open mr-1"></i> <span>Unlock App</span>
-            </button>
-            <button type="button" onclick="triggerBiometricFingerprintAuth()" id="btnBiometricQuick" class="w-full bg-slate-100 text-slate-700 font-bold py-2.5 rounded-xl text-[10.5px] border border-slate-200 flex items-center justify-center space-x-2 transition active:scale-95">
-                <i class="fa-solid fa-fingerprint text-sm text-[#00d09c]"></i> <span>Unlock with Fingerprint</span>
-            </button>
-        </div>
-
-        <button onclick="handleForgotPinReset()" class="text-[10px] text-amber-600 hover:text-amber-700 font-mono underline block mx-auto pt-2 font-bold active:scale-95 transition">
-            <i class="fa-solid fa-key mr-1"></i> Forgot PIN? Reset with OTP
-        </button>
-
-        <button onclick="handleSwitchAccountOrDevice()" class="text-[9px] text-slate-500 hover:text-slate-800 font-mono underline block mx-auto pt-1">Switch User / Login on New Device</button>
-    </div>
-</div>
-
-<div id="setupPinModal" class="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-md flex items-center justify-center p-4 hidden">
-    <div class="groww-card w-full max-w-sm p-6 space-y-4 shadow-2xl text-center bg-white">
-        <div class="w-12 h-12 rounded-2xl bg-[#00d09c]/10 text-[#00d09c] flex items-center justify-center mx-auto text-xl border border-[#00d09c]/30">
-            <i class="fa-solid fa-shield-halved"></i>
-        </div>
-        <h3 class="text-sm font-black text-slate-900 heading-font">Set 6-Digit Master PIN</h3>
-        <p class="text-[10px] text-slate-500">Stored server-side with PBKDF2 salt &amp; atomic DO attempt lockout</p>
-        <div class="space-y-2 text-left">
-            <div>
-                <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Create 6-Digit PIN</label>
-                <input type="password" id="newPinInput" maxlength="6" inputmode="numeric" placeholder="• • • • • •" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-center text-sm font-black tracking-widest mono-font text-slate-900 focus:outline-none focus:border-[#00d09c]">
-            </div>
-            <div>
-                <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Confirm 6-Digit PIN</label>
-                <input type="password" id="confirmPinInput" maxlength="6" inputmode="numeric" placeholder="• • • • • •" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-center text-sm font-black tracking-widest mono-font text-slate-900 focus:outline-none focus:border-[#00d09c]">
-            </div>
-        </div>
-        <div id="setupPinErrorMsg" class="hidden text-[10px] font-bold text-[#eb5b3c] font-mono"></div>
-        <button onclick="handleSaveInitialPinAndBiometric()" id="btnSaveInitialPin" class="w-full groww-btn-green py-2.5 rounded-xl text-xs active:scale-95 transition">Save PIN Securely</button>
-    </div>
+    </form>
 </div>
 
 <div id="subscriptionLockModal" role="dialog" aria-modal="true" aria-labelledby="subscriptionLockTitle" class="fixed inset-0 z-[100] bg-white flex items-center justify-center overflow-y-auto p-4 hidden">
@@ -146,251 +111,9 @@
     </div>
 </div>
 
-<div id="authKycModal" class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center p-3">
-    <div class="groww-card w-full max-w-md p-5 space-y-4 shadow-2xl relative bg-white">
-        <button type="button" onclick="handleAuthBackNavigation()" title="Go Back" class="absolute top-4 left-4 text-slate-500 hover:text-[#00d09c] p-1.5 rounded-lg text-sm active:scale-95 transition flex items-center space-x-1">
-            <i class="fa-solid fa-arrow-left"></i> <span class="text-[10px] font-mono font-bold">Back</span>
-        </button>
-        <button type="button" onclick="handleSafeAuthModalClose()" title="Close Modal" class="absolute top-4 right-4 text-slate-500 hover:text-slate-900 p-1.5 rounded-lg text-sm active:scale-95 transition"><i class="fa-solid fa-xmark"></i></button>
 
-        <div class="text-center space-y-1 pt-2">
-            <div class="inline-flex p-3 bg-[#00d09c]/10 rounded-2xl border border-[#00d09c]/30 text-[#00d09c] mb-1">
-                <i class="fa-solid fa-shield-halved text-2xl"></i>
-            </div>
-            <h2 class="text-lg font-black text-slate-900 heading-font">ARAF <span class="text-[#00d09c]">INTELLIGENCE</span></h2>
-        </div>
 
-        <div id="authStepPhone" class="space-y-3.5">
-            <div class="flex space-x-1 font-mono text-[10px] font-bold bg-slate-100 p-1 rounded-xl border border-slate-200">
-                <button type="button" onclick="switchAuthMode('LOGIN')" id="tabAuthLogin" class="flex-1 py-2 rounded-lg groww-btn-green transition shadow-sm font-bold">Client ID Login</button>
-                <button type="button" onclick="switchAuthMode('SIGNUP')" id="tabAuthSignup" class="flex-1 py-2 rounded-lg text-slate-500 hover:text-slate-900 transition font-bold">New Registration</button>
-            </div>
 
-            <div id="formClientIdLogin" class="space-y-2.5">
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Trader UID or Email</label>
-                    <input type="text" id="loginTraderUid" maxlength="64" placeholder="e.g. RAHU-84920153 or trader@gmail.com" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-[#00d09c] font-black mono-font focus:outline-none focus:border-[#00d09c]">
-                </div>
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Password</label>
-                    <div class="relative">
-                        <input type="password" id="loginPassword" onkeydown="if(event.key==='Enter') handleTraderUidLogin()" placeholder="Enter password" class="w-full bg-slate-100 border border-slate-200 rounded-xl pl-3 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-                        <button type="button" onclick="togglePasswordVisibility('loginPassword', this)" title="Show/Hide Password" class="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-[#00d09c] transition">
-                            <i class="fa-solid fa-eye text-xs"></i>
-                        </button>
-                    </div>
-                </div>
-                <button onclick="handleTraderUidLogin()" id="btnLoginUidSubmit" class="w-full groww-btn-green py-3 rounded-xl text-xs active:scale-95 transition shadow-lg flex items-center justify-center space-x-1.5 mt-1 font-bold">
-                    <i class="fa-solid fa-lock-open mr-1"></i> <span>Login Securely</span>
-                </button>
-                
-                <button type="button" onclick="openAccountRecoveryModal()" class="text-[10px] text-amber-600 hover:text-amber-700 font-mono underline block mx-auto pt-2 font-bold active:scale-95 transition">
-                    <i class="fa-solid fa-key mr-1"></i> Forgot Password / Recover Account?
-                </button>
-            </div>
-
-            <div id="formNewRegistration" class="hidden space-y-2.5">
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Gmail / Email Address</label>
-                    <input type="email" id="signupEmailInput" placeholder="trader@gmail.com" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-                </div>
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Create Password (Min 6 chars)</label>
-                    <div class="relative">
-                        <input type="password" id="signupPasswordInput" placeholder="••••••••" class="w-full bg-slate-100 border border-slate-200 rounded-xl pl-3 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-                        <button type="button" onclick="togglePasswordVisibility('signupPasswordInput', this)" title="Show/Hide Password" class="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-[#00d09c] transition">
-                            <i class="fa-solid fa-eye text-xs"></i>
-                        </button>
-                    </div>
-                </div>
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Confirm Password</label>
-                    <div class="relative">
-                        <input type="password" id="signupConfirmPasswordInput" placeholder="••••••••" class="w-full bg-slate-100 border border-slate-200 rounded-xl pl-3 pr-9 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-                        <button type="button" onclick="togglePasswordVisibility('signupConfirmPasswordInput', this)" title="Show/Hide Password" class="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-[#00d09c] transition">
-                            <i class="fa-solid fa-eye text-xs"></i>
-                        </button>
-                    </div>
-                </div>
-                <button onclick="handleNewUserSignup()" id="btnSignupSubmit" class="w-full groww-btn-green py-3 rounded-xl text-xs active:scale-95 transition shadow-lg flex items-center justify-center space-x-1.5 mt-1 font-bold">
-                    <i class="fa-solid fa-user-plus mr-1"></i> <span>Verify Gmail OTP &amp; Create Account</span>
-                </button>
-                <button onclick="handleGoogleOneTapLogin()" class="w-full bg-white hover:bg-slate-50 text-slate-900 font-extrabold py-2.5 px-3 rounded-xl text-xs active:scale-95 transition flex items-center justify-center space-x-2 border border-slate-200 shadow-sm mt-2">
-                    <svg class="w-4 h-4" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/></svg>
-                    <span>Quick Signup with Google</span>
-                </button>
-            </div>
-            <div id="authCustomErrorMsg" class="hidden text-[10px] font-bold text-[#eb5b3c] font-mono text-center"></div>
-        </div>
-
-        <div id="authStepKyc" class="hidden space-y-3 text-left max-h-[75vh] overflow-y-auto scrollbar-hidden pr-1">
-            <div class="bg-[#00d09c]/10 border border-[#00d09c]/30 p-2.5 rounded-xl flex items-center justify-between">
-                <div>
-                    <span class="text-[8.5px] bg-[#00d09c] text-white font-black px-1.5 py-0.2 rounded font-mono uppercase">KYC COMPLIANCE</span>
-                    <h4 class="text-xs font-black text-slate-900 mt-0.5 heading-font">Investor Profile Verification Desk</h4>
-                </div>
-                <i class="fa-solid fa-shield-halved text-[#00d09c] text-lg"></i>
-            </div>
-            <div id="firebaseEmailVerifyBackupBox" class="hidden bg-amber-500/10 border border-amber-500/30 p-2.5 rounded-xl space-y-1.5">
-                <p class="text-[9.5px] text-amber-700 font-bold">Email verification pending! Click below to receive a Firebase verification link in your inbox, then tap Recheck.</p>
-                <div class="flex space-x-2">
-                    <button type="button" onclick="sendFirebaseVerificationBackup()" class="flex-1 bg-amber-500 text-white font-black py-1.5 rounded-lg text-[9.5px]">Send Verification Link</button>
-                    <button type="button" onclick="recheckFirebaseEmailVerified()" class="flex-1 bg-slate-200 text-slate-800 font-bold py-1.5 rounded-lg text-[9.5px] border border-slate-300">I Clicked Link (Recheck)</button>
-                </div>
-            </div>
-            <div class="space-y-2">
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Full Legal Name (As per PAN)</label>
-                    <input type="text" id="kycFullName" placeholder="e.g. RAHUL SHARMA" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 uppercase focus:outline-none focus:border-[#00d09c]">
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Date of Birth</label>
-                        <input type="date" id="kycDob" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-2.5 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-                    </div>
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Contact Number</label>
-                        <input type="tel" id="kycPhone" maxlength="10" placeholder="10-digit mobile" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 mono-font focus:outline-none focus:border-[#00d09c]">
-                    </div>
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">PAN Number</label>
-                        <input type="text" id="kycPanNumber" maxlength="10" placeholder="ABCDE1234F" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-amber-600 uppercase font-black mono-font focus:outline-none focus:border-[#00d09c]">
-                    </div>
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Aadhaar Last 4</label>
-                        <input type="password" id="kycAadhaarLast4" maxlength="4" placeholder="•••• 8912" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 text-center mono-font focus:outline-none focus:border-[#00d09c]">
-                    </div>
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Income Bracket</label>
-                        <select id="kycIncome" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-2 py-2 text-[11px] text-slate-900 focus:outline-none">
-                            <option value="1_5L">₹1L - ₹5L</option>
-                            <option value="5_15L" selected>₹5L - ₹15L</option>
-                            <option value="15_25L">₹15L - ₹25L</option>
-                            <option value="25L_PLUS">Above ₹25L (HNI)</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Experience</label>
-                        <select id="kycExperience" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-2 py-2 text-[11px] text-slate-900 focus:outline-none">
-                            <option value="INTERMEDIATE" selected>1-3 Yrs</option>
-                            <option value="PRO">3+ Yrs</option>
-                            <option value="BEGINNER">Under 1 Yr</option>
-                        </select>
-                    </div>
-                </div>
-                <div>
-                    <label class="text-[9.5px] font-bold text-slate-600 block mb-0.5">Trading Authorization</label>
-                    <select id="kycSegment" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-2 py-2 text-[11px] text-[#00d09c] font-bold focus:outline-none">
-                        <option value="ALL">NSE F&amp;O + Equity Cash + Crypto Desk</option>
-                        <option value="FNO_ONLY">NSE Derivatives Only</option>
-                        <option value="CRYPTO_ONLY">Crypto Futures Only</option>
-                    </select>
-                </div>
-                <div class="p-2.5 rounded-xl bg-slate-100 border border-slate-200">
-                    <label class="flex items-start space-x-2 cursor-pointer">
-                        <input type="checkbox" id="kycRiskConsent" class="mt-0.5 rounded border-slate-300 text-[#00d09c] focus:ring-0 bg-white">
-                        <span class="text-[9px] text-slate-600 leading-snug">I declare all details authentic for manual admin compliance review. I understand derivatives carry capital risk and I trade within disciplined limits.</span>
-                    </label>
-                </div>
-            </div>
-            <div id="kycErrorBanner" class="hidden text-[10px] font-mono font-bold text-[#eb5b3c] text-center"></div>
-            <button onclick="handleSubmitForVerification()" id="btnSubmitKyc" class="w-full groww-btn-green py-3 rounded-xl text-xs active:scale-95 transition flex items-center justify-center space-x-1.5 font-bold">
-                <i class="fa-solid fa-file-shield"></i> <span>Submit Verification to Admin Review</span>
-            </button>
-            <button type="button" onclick="backFromKycToAuthTabs()" class="w-full bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-2 rounded-xl text-[10.5px] transition border border-slate-300 active:scale-95 flex items-center justify-center space-x-1.5">
-                <i class="fa-solid fa-arrow-left text-xs"></i> <span>Back to Client ID Login / Registration</span>
-            </button>
-        </div>
-
-        <div id="authStepPending" class="hidden space-y-3 text-center py-3">
-            <div class="w-12 h-12 rounded-full bg-amber-500/10 border border-amber-500/40 text-amber-600 flex items-center justify-center mx-auto text-xl">
-                <i class="fa-solid fa-user-clock animate-pulse"></i>
-            </div>
-            <h3 class="text-sm font-black text-slate-900 heading-font">Pending Admin Approval</h3>
-            <p class="text-[11px] text-slate-600 leading-relaxed">Your compliance profile has been submitted to ARAF Admin Desk. Your app will unlock immediately upon verification.</p>
-            <div class="bg-slate-100 border border-slate-200 rounded-xl p-3 max-w-xs mx-auto text-left font-mono text-[10px] space-y-1.5">
-                <div class="flex justify-between text-slate-600"><span>Trader Name:</span> <b id="pendingUserName" class="text-slate-900 uppercase font-bold">-</b></div>
-                <div class="flex justify-between text-slate-600"><span>Trader UID:</span> <b id="pendingUserUid" class="text-[#00d09c] font-black">-</b></div>
-                <div class="flex justify-between text-slate-600"><span>PAN Masked:</span> <b id="pendingUserPan" class="text-amber-600 font-bold">-</b></div>
-                <div class="flex justify-between text-slate-600"><span>Status:</span> <span id="pendingUserKycStatus" class="text-amber-600 font-black">PENDING_ADMIN_REVIEW</span></div>
-            </div>
-            <div class="flex space-x-2 pt-1">
-                <button type="button" onclick="recheckAdminApprovalStatus()" class="flex-1 groww-btn-green py-2.5 rounded-xl text-[10.5px] active:scale-95 transition">
-                    <i class="fa-solid fa-arrows-rotate mr-1"></i> Check Status
-                </button>
-                <button type="button" onclick="handleSwitchAccountOrDevice()" class="flex-1 bg-slate-200 text-slate-800 font-bold py-2.5 rounded-xl text-[10.5px] border border-slate-300 active:scale-95 transition">
-                    Switch Account
-                </button>
-            </div>
-        </div>
-    </div>
-</div>
-
-<div id="accountRecoveryModal" class="fixed inset-0 z-[99999] bg-slate-950/70 backdrop-blur-md flex items-center justify-center p-3 hidden">
-    <div class="groww-card w-full max-w-sm p-5 space-y-4 shadow-2xl relative border border-[#00d09c]/30 opportunity-glow bg-white">
-        <button onclick="closeAccountRecoveryModal()" title="Back" class="absolute top-3 right-3 text-slate-500 hover:text-slate-900 p-1 text-sm"><i class="fa-solid fa-xmark"></i></button>
-
-        <div class="text-center space-y-1">
-            <div class="inline-flex p-2.5 bg-amber-500/10 rounded-2xl border border-amber-500/30 text-amber-600 mb-1">
-                <i class="fa-solid fa-shield-cat text-2xl"></i>
-            </div>
-            <h3 class="text-sm font-black text-slate-900 heading-font">ARAF Intelligence Vault</h3>
-            <p class="text-[10px] text-slate-500 font-mono">Email OTP Verification &amp; Recovery Desk</p>
-        </div>
-
-        <div id="recoveryStepEmail" class="space-y-3">
-            <div>
-                <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Enter Registered Email</label>
-                <input type="email" id="recoveryEmailInput" placeholder="trader@gmail.com" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#00d09c]">
-            </div>
-            <button onclick="sendRecoveryOtpToEmail()" id="btnSendOtp" class="w-full groww-btn-green py-2.5 rounded-xl text-xs active:scale-95 transition shadow-lg flex items-center justify-center space-x-1.5 font-bold">
-                <i class="fa-solid fa-paper-plane mr-1"></i> <span>Send Password Reset Link (Firebase)</span>
-            </button>
-            <button onclick="sendPinResetServerOtp()" id="btnSendPinOtp" class="hidden w-full bg-amber-500 hover:bg-amber-600 text-white py-2.5 rounded-xl text-xs active:scale-95 transition shadow-lg flex items-center justify-center space-x-1.5 font-bold">
-                <i class="fa-solid fa-key mr-1"></i> <span>Send 6-Digit PIN Reset OTP</span>
-            </button>
-        </div>
-
-        <div id="recoveryStepOtp" class="hidden space-y-3">
-            <div class="bg-slate-100 p-2 rounded-xl border border-slate-200 text-center">
-                <span class="text-[9px] text-slate-500 block">6-Digit OTP Sent to Inbox</span>
-                <b id="displayTargetEmail" class="text-[10px] text-[#00d09c] mono-font"></b>
-            </div>
-            <div>
-                <label class="text-[9.5px] font-bold text-slate-600 block mb-1 text-center">Enter 6-Digit OTP</label>
-                <input type="text" id="recoveryOtpInput" maxlength="6" inputmode="numeric" placeholder="• • • • • •" class="w-full bg-slate-100 border-2 border-amber-500/50 rounded-xl py-2 text-center text-lg font-black tracking-[0.3em] mono-font text-slate-900 focus:outline-none focus:border-amber-500">
-            </div>
-            <button onclick="verifyRecoveryOtp()" id="btnVerifyOtpSubmit" class="w-full bg-amber-500 hover:bg-amber-600 text-white font-black py-2.5 rounded-xl text-xs active:scale-95 transition shadow-lg">
-                Verify OTP Code
-            </button>
-            <button onclick="backToSignupEmailStep()" class="text-[9px] text-slate-500 hover:text-slate-900 underline block mx-auto pt-1 font-mono">Wrong Email? Change Email</button>
-        </div>
-
-        <div id="recoveryStepReset" class="hidden space-y-3 text-left">
-            <div class="bg-slate-100 border border-[#00d09c]/40 p-2.5 rounded-xl text-center">
-                <span class="text-[8.5px] text-slate-500 uppercase font-mono block">Verified Account:</span>
-                <h4 id="recoveredTraderUidText" class="text-sm font-black text-[#00d09c] mono-font tracking-wider mt-0.5 select-all">-</h4>
-            </div>
-            <div>
-                <label class="text-[9.5px] font-bold text-slate-600 block mb-1">Set New 6-Digit Master PIN</label>
-                <input type="password" id="resetNewPin" maxlength="6" inputmode="numeric" placeholder="• • • • • •" class="w-full bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 text-center text-sm font-black tracking-widest mono-font text-slate-900 focus:outline-none focus:border-[#00d09c]">
-            </div>
-            <button onclick="finalizeAccountCredentialsReset()" class="w-full groww-btn-green py-2.5 rounded-xl text-xs active:scale-95 transition shadow-lg font-bold">
-                Save New PIN &amp; Unlock
-            </button>
-        </div>
-
-        <div id="recoveryErrorMsg" class="hidden text-[10px] font-mono font-bold text-[#eb5b3c] text-center"></div>
-
-        <button onclick="closeAccountRecoveryModal()" class="text-[9.5px] text-slate-500 hover:text-slate-800 font-mono underline block mx-auto pt-1">
-            Back to Login
-        </button>
-    </div>
-</div>
 
 <div id="intradaySquareOffModal" class="fixed inset-0 z-[9999] bg-slate-950/70 backdrop-blur-md flex items-center justify-center p-4 hidden">
     <div class="groww-card border-2 border-[#eb5b3c] w-full max-w-sm p-5 space-y-4 shadow-2xl text-center radar-blink-sell bg-white">

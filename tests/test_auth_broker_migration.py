@@ -164,6 +164,78 @@ def test_trader_uid_resolution_verifies_firebase_password(monkeypatch):
     assert verified == [("trader@example.com", "test-password")]
 
 
+def test_master_password_login_returns_signed_session_token(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+    with TestClient(_client(authenticated=False)) as client:
+        response = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        session = client.get(
+            "/auth/master-session",
+            headers={"Authorization": f"Bearer {response.json()['access_token']}"},
+        )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["success"] is True
+    assert result["token_type"] == "bearer"
+    assert session.status_code == 200
+    assert session.json() == {"success": True}
+    claims = security.decode_access_token(result["access_token"])
+    assert claims["sub"] == "master-terminal"
+    assert claims["role"] == "master"
+
+
+def test_master_password_login_rejects_bad_or_unconfigured_password(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+
+    with TestClient(_client(authenticated=False)) as client:
+        rejected = client.post("/auth/master-login", json={"password": "incorrect"})
+        settings.app_env = "production"
+        settings.master_password = ""
+        unavailable = client.post("/auth/master-login", json={"password": "incorrect"})
+
+    assert rejected.status_code == 401
+    assert rejected.json()["detail"] == "Incorrect Master Password"
+    assert unavailable.status_code == 503
+
+
+def test_master_login_uses_development_secret_when_password_is_unset(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        app_secret="a-long-random-development-secret",
+        jwt_secret="",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    redis = SimpleNamespace(enabled=False)
+
+    with TestClient(_client(authenticated=False, redis=redis)) as client:
+        response = client.post(
+            "/auth/master-login",
+            json={"password": "a-long-random-development-secret"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+
+
 def test_logout_revokes_current_token_until_expiry(monkeypatch):
     database = _MemoryDatabase()
     redis = _MemoryRedis()

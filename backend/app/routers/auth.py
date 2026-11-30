@@ -25,6 +25,7 @@ from ..dependencies import current_subject
 from ..schemas import (
     KycSubmission,
     LoginRequest,
+    MasterPasswordLogin,
     OtpSendRequest,
     OtpVerifyRequest,
     PinRequest,
@@ -32,6 +33,7 @@ from ..schemas import (
     TraderUidLoginRequest,
 )
 from ..security import (
+    create_access_token,
     create_pbkdf2_pin,
     create_pin_session_token,
     decode_access_token,
@@ -49,6 +51,8 @@ OTP_MAX_ATTEMPTS = 5
 OTP_VERIFIED_TTL = timedelta(minutes=30)
 PIN_MAX_ATTEMPTS = 5
 PIN_LOCK_SECONDS = 900
+MASTER_LOGIN_MAX_ATTEMPTS = 10
+MASTER_LOGIN_WINDOW_SECONDS = 60
 
 
 def _require_database(request: Request) -> Any:
@@ -63,6 +67,90 @@ def _require_redis(request: Request) -> Any:
     if not redis.enabled:
         raise HTTPException(status_code=503, detail="Authentication rate-limit storage unavailable")
     return redis
+
+
+@router.post("/master-login")
+async def master_password_login(
+    payload: MasterPasswordLogin,
+    request: Request,
+) -> dict[str, Any]:
+    settings = get_settings()
+    configured_password = settings.master_password
+    if not configured_password and settings.app_env.lower() == "development":
+        configured_password = settings.app_secret or settings.jwt_secret
+    if not configured_password:
+        raise HTTPException(
+            status_code=503,
+            detail="Master password is not configured",
+        )
+
+    client_ip = request.client.host if request.client else "unknown"
+    redis = request.app.state.redis
+    if redis.enabled:
+        try:
+            attempts = await redis.increment_with_expiry(
+                f"auth:master-login:ip:{client_ip}",
+                MASTER_LOGIN_WINDOW_SECONDS,
+            )
+        except RedisError as exc:
+            logger.warning("Master login rate limit unavailable: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="Authentication temporarily unavailable",
+            ) from exc
+    elif settings.app_env.lower() == "development":
+        now = time.monotonic()
+        counters = getattr(request.app.state, "master_login_attempts", {})
+        attempts, expires_at = counters.get(client_ip, (0, 0.0))
+        if expires_at <= now:
+            attempts = 0
+        attempts += 1
+        counters[client_ip] = (attempts, now + MASTER_LOGIN_WINDOW_SECONDS)
+        request.app.state.master_login_attempts = {
+            ip: state for ip, state in counters.items() if state[1] > now
+        }
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication temporarily unavailable",
+        )
+    if attempts > MASTER_LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many login attempts")
+
+    supplied_digest = hashlib.sha256(payload.password.encode("utf-8")).digest()
+    configured_digest = hashlib.sha256(configured_password.encode("utf-8")).digest()
+    if not hmac.compare_digest(supplied_digest, configured_digest):
+        raise HTTPException(status_code=401, detail="Incorrect Master Password")
+
+    try:
+        token = create_access_token(
+            "master-terminal",
+            role="master",
+            ttl_minutes=settings.pin_ttl_minutes,
+        )
+    except RuntimeError as exc:
+        logger.error("Master session signing secret is not configured")
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication is not configured",
+        ) from exc
+    return {
+        "success": True,
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": settings.pin_ttl_minutes * 60,
+    }
+
+
+@router.get("/master-session")
+async def verify_master_session(
+    request: Request,
+    subject: str = Depends(current_subject),
+) -> dict[str, bool]:
+    claims = request.state.auth_claims
+    if subject != "master-terminal" or claims.get("role") != "master":
+        raise HTTPException(status_code=401, detail="Invalid or expired master session")
+    return {"success": True}
 
 
 def _has_persistence(status: Any) -> bool:

@@ -19,10 +19,16 @@ def test_fastapi_serves_frontend_without_exposing_env_file():
 
 def test_fastapi_serves_terminal_files_from_static_directory():
     client = TestClient(app)
+    html = client.get("/").text
 
-    assert "ARAF INTELLIGENCE" in client.get("/").text
+    assert "ARAF INTELLIGENCE" in html
+    assert 'id="masterPasswordModal"' in html
+    assert 'id="authKycModal"' not in html
+    assert 'id="accountRecoveryModal"' not in html
+    assert 'id="quickUnlockModal"' not in html
+    assert 'id="setupPinModal"' not in html
     assert "HARDENED INSTITUTIONAL ENGINE" in client.get("/app.js").text
-    assert "araf-api-base" in client.get("/").text
+    assert "araf-api-base" in html
 
 
 def test_ghost_admin_is_served_locally_with_master_statuses():

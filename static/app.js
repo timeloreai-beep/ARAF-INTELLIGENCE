@@ -52,6 +52,7 @@ const FASTAPI_TARGET_ROUTES = Object.freeze({
     news_article: "/news/article"
 });
 const LOCAL_TERMINAL_SETTINGS_KEY = "ARAF_TERMINAL_SETTINGS";
+const MASTER_SESSION_KEY = "ARAF_MASTER_SESSION";
 let terminalPreferences = {
     theme: "light",
     news_lang: "en-US",
@@ -356,6 +357,71 @@ async function secureApiCall(target, options = {}) {
     return normalizeFastApiTargetResponse(target, response);
 }
 
+async function handleMasterPasswordUnlock(event) {
+    event.preventDefault();
+    const input = document.getElementById("masterPasswordInput");
+    const error = document.getElementById("masterPasswordError");
+    const button = document.getElementById("masterPasswordSubmit");
+    const password = input?.value || "";
+    if (!password) return;
+
+    error?.classList.add("hidden");
+    if (button) {
+        button.disabled = true;
+        button.textContent = "Verifying…";
+    }
+
+    try {
+        const response = await fastApiRequest("/auth/master-login", {
+            method: "POST",
+            body: { password }
+        });
+        if (!response.ok || !response.data?.success || !response.data?.access_token) {
+            if (error) {
+                error.textContent = response.status === 401
+                    ? "Incorrect Master Password"
+                    : response.data?.detail || "Unable to unlock terminal. Please try again.";
+                error.classList.remove("hidden");
+            }
+            input?.select();
+            return;
+        }
+
+        sessionStorage.setItem(MASTER_SESSION_KEY, response.data.access_token);
+        SESSION_VAULT.pinSessionToken = response.data.access_token;
+        if (input) input.value = "";
+        document.getElementById("masterPasswordModal")?.classList.add("hidden");
+        await unlockTerminalSuccess();
+    } finally {
+        if (button) {
+            button.disabled = false;
+            button.textContent = "Unlock Terminal";
+        }
+    }
+}
+
+async function initializeMasterPasswordGate() {
+    const modal = document.getElementById("masterPasswordModal");
+    const input = document.getElementById("masterPasswordInput");
+    const token = sessionStorage.getItem(MASTER_SESSION_KEY);
+    if (!token) {
+        input?.focus();
+        return;
+    }
+
+    SESSION_VAULT.pinSessionToken = token;
+    const response = await fastApiRequest("/auth/master-session");
+    if (response.ok && response.data?.success) {
+        modal?.classList.add("hidden");
+        await unlockTerminalSuccess();
+        return;
+    }
+
+    sessionStorage.removeItem(MASTER_SESSION_KEY);
+    SESSION_VAULT.pinSessionToken = null;
+    input?.focus();
+}
+
 function loadLocalTerminalPreferences() {
     try {
         const saved = JSON.parse(localStorage.getItem(LOCAL_TERMINAL_SETTINGS_KEY) || "{}");
@@ -414,7 +480,10 @@ async function fastApiRequest(path, options = {}) {
     const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs || 12000);
     try {
         const headers = { ...(options.headers || {}) };
-        if (auth.currentUser) {
+        const masterSession = sessionStorage.getItem(MASTER_SESSION_KEY);
+        if (masterSession) {
+            headers.Authorization = `Bearer ${masterSession}`;
+        } else if (auth.currentUser) {
             headers.Authorization = `Bearer ${await auth.currentUser.getIdToken(options.forceTokenRefresh === true)}`;
         }
         if (SESSION_VAULT.pinSessionToken) {
@@ -715,7 +784,7 @@ function applyHardLockUi(lossAmount) {
 }
 
 function syncDailyPnlToServer(dailyPnlInr, force = false) {
-    if (!auth.currentUser || !Number.isFinite(dailyPnlInr) || isPnlBreachSyncInFlight) return;
+    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !Number.isFinite(dailyPnlInr) || isPnlBreachSyncInFlight) return;
     const now = Date.now();
     if (!force && now - lastRiskPnlSyncAt < 1000) return;
     lastRiskPnlSyncAt = now;
@@ -742,7 +811,7 @@ function syncDailyPnlToServer(dailyPnlInr, force = false) {
 }
 
 async function syncServerRiskState() {
-    if (!auth.currentUser) return false;
+    if (!auth.currentUser && !SESSION_VAULT.pinSessionToken) return false;
     try {
         const res = await fastApiRequest("/risk/state");
         if (!res.ok || !res.data?.risk) {
@@ -1282,7 +1351,7 @@ async function unlockTerminalSuccess() {
         return;
     }
 
-    if (auth.currentUser) {
+    if (SESSION_VAULT.pinSessionToken) {
         const [riskReady, automationReady] = await Promise.all([
             syncServerRiskState(),
             syncAutoTradeState()
@@ -1436,109 +1505,7 @@ function dismissQuickUnlockModal() {
     }
 }
 
-auth.onAuthStateChanged(async (user) => {
-    if (user) {
-        isTerminalUnlocked = false;
-        SESSION_VAULT.userKey = user.uid;
-        const [, riskReady, autoTradeReady] = await Promise.all([
-            syncTerminalPreferences(),
-            syncServerRiskState(),
-            syncAutoTradeState()
-        ]);
-        if (!riskReady || !autoTradeReady) {
-            isTerminalUnlocked = false;
-            document.getElementById("hudUserStatusText").textContent =
-                "Server risk/kill-switch status unavailable. Trading remains blocked.";
-            return;
-        }
-        renderAutoTradeUi();
-        checkHardKillSwitchLock();
-        let loadRes = await ArafCloudMaster.loadUserFromAnyDevice(false);
-
-        if (loadRes.status === "ERROR" && loadRes.httpStatus === 401) {
-            loadRes = await ArafCloudMaster.loadUserFromAnyDevice(true);
-        }
-
-        if (loadRes.status === "ERROR") {
-            const errBox = document.getElementById("authCustomErrorMsg");
-            if (errBox) {
-                errBox.textContent = `Server Error (${loadRes.httpStatus || 0}): ${loadRes.message || "Check connection or re-login."}`;
-                errBox.classList.remove("hidden");
-            }
-            document.getElementById("hudUserStatusText").textContent = "Server unreachable. Check connection & reload.";
-            return;
-        }
-
-        const cloudData = loadRes.fullData;
-        if (cloudData?.profile?.isActive === false) {
-            SESSION_VAULT.activeUser = cloudData.profile;
-            showPendingAdminHoldScreen(cloudData.profile);
-            alert("Your account access is disabled. Contact ARAF support for assistance.");
-            return;
-        }
-        if (cloudData && cloudData.profile && cloudData.profile.kycStatus) {
-            SESSION_VAULT.savedCloudUser = cloudData;
-            SESSION_VAULT.activeUser = cloudData.profile;
-
-            const st = cloudData.profile.kycStatus;
-            updateSubscriptionStatusUi();
-            if (cloudData.profile.isActive === false) {
-                showPendingAdminHoldScreen(cloudData.profile);
-                return;
-            }
-            if (st !== "APPROVED" && st !== "VERIFIED_COMPLIANT") {
-                showPendingAdminHoldScreen(cloudData.profile);
-                return;
-            }
-            if (!isSubscriptionActive(cloudData.profile)) {
-                showSubscriptionPaywall();
-                return;
-            }
-
-            if (SESSION_VAULT.hasServerPin) {
-                const savedPinTok = sessionStorage.getItem("ARAF_PIN_SESSION");
-                if (savedPinTok) {
-                    SESSION_VAULT.pinSessionToken = savedPinTok;
-                    unlockTerminalSuccess();
-                } else if (isTerminalUnlocked && SESSION_VAULT.pinSessionToken) {
-                    unlockTerminalSuccess();
-                } else {
-                    document.getElementById("unlockWelcomeTitle").textContent = `Welcome, ${cloudData.profile?.fullName || "Trader"}!`;
-                    document.getElementById("quickUnlockModal")?.classList.remove("hidden");
-                    document.getElementById("authKycModal")?.classList.add("hidden");
-                }
-            } else {
-                document.getElementById("authKycModal")?.classList.add("hidden");
-                document.getElementById("setupPinModal")?.classList.remove("hidden");
-            }
-        } else {
-            document.getElementById("authStepPhone")?.classList.add("hidden");
-            document.getElementById("authStepKyc")?.classList.remove("hidden");
-            document.getElementById("authKycModal")?.classList.remove("hidden");
-            if (!user.emailVerified && !isServerOtpVerifiedThisSession) {
-                document.getElementById("firebaseEmailVerifyBackupBox")?.classList.remove("hidden");
-            }
-        }
-    } else {
-        if (subscriptionStatusPollTimer) clearInterval(subscriptionStatusPollTimer);
-        subscriptionStatusPollTimer = null;
-        isTerminalUnlocked = false;
-        serverRiskStateLoaded = false;
-        serverAutoTradeStateLoaded = false;
-        riskPnlSyncFailed = true;
-        SESSION_VAULT.pinSessionToken = null;
-        if (backendOpportunityPollTimer) clearInterval(backendOpportunityPollTimer);
-        if (backendAutomationScanTimer) clearInterval(backendAutomationScanTimer);
-        backendOpportunityPollTimer = null;
-        backendAutomationScanTimer = null;
-        backendAutomationScanBusy = false;
-        OPPORTUNITY_QUEUE = [];
-        dismissOpportunityPopup();
-        sessionStorage.removeItem("ARAF_PIN_SESSION");
-        document.getElementById("quickUnlockModal")?.classList.add("hidden");
-        document.getElementById("authKycModal")?.classList.remove("hidden");
-    }
-});
+auth.onAuthStateChanged(() => {});
 
 let pendingAuthSession = { email: "", pass: "", mode: "SIGNUP" };
 let recoverySessionState = { email: "", mode: "PASSWORD_RESET" };
@@ -2005,7 +1972,7 @@ async function handleSessionWipeLogout() {
     try {
         if (subscriptionStatusPollTimer) clearInterval(subscriptionStatusPollTimer);
         subscriptionStatusPollTimer = null;
-        if (auth.currentUser) {
+        if (SESSION_VAULT.pinSessionToken) {
             await secureApiCall("logout_session", { method: "POST" }).catch(() => {});
         }
         if (binanceWs) { binanceWs.onclose = null; binanceWs.close(); binanceWs = null; }
@@ -2019,6 +1986,7 @@ async function handleSessionWipeLogout() {
         await auth.signOut().catch(() => {});
         sessionStorage.removeItem("ARAF_SESSION_UNLOCKED");
         sessionStorage.removeItem("ARAF_PIN_SESSION");
+        sessionStorage.removeItem(MASTER_SESSION_KEY);
         ["ARAF_PERMANENT_TRADER_UID", "ARAF_LAST_ACTIVE_USERKEY", "ARAF_USER_EMAIL", "ARAF_MASTER_PIN_HASH"].forEach(k => localStorage.removeItem(k));
 
         SESSION_VAULT.userKey = null;
@@ -6722,7 +6690,7 @@ function renderAutoTradeUi() {
 }
 
 async function syncAutoTradeState() {
-    if (!auth.currentUser) return false;
+    if (!auth.currentUser && !SESSION_VAULT.pinSessionToken) return false;
     try {
         const res = await fastApiRequest("/automation/settings");
         if (!res.ok || !res.data?.automation) {
@@ -6748,7 +6716,7 @@ async function syncAutoTradeState() {
 }
 
 async function pollBackendOpportunities() {
-    if (!auth.currentUser || !isTerminalUnlocked) return;
+    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !isTerminalUnlocked) return;
     const res = await fastApiRequest("/automation/opportunities");
     if (res.ok && Array.isArray(res.data?.opportunities)) {
         enqueueOpportunities(res.data.opportunities);
@@ -6756,7 +6724,7 @@ async function pollBackendOpportunities() {
 }
 
 async function runBackendAutomationScan() {
-    if (!auth.currentUser || !isTerminalUnlocked || document.hidden || backendAutomationScanBusy) return;
+    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !isTerminalUnlocked || document.hidden || backendAutomationScanBusy) return;
     backendAutomationScanBusy = true;
     try {
         const scope = window.AUTO_TRADE_STATE?.allowedMarkets || "ALL";
@@ -6979,6 +6947,7 @@ function bootArafTerminal() {
     document.getElementById("setupPinModal")?.classList.add("hidden");
     document.getElementById("authKycModal")?.classList.add("hidden");
     document.getElementById("subscriptionLockModal")?.classList.add("hidden");
+    void initializeMasterPasswordGate();
 
     try {
         if ("serviceWorker" in navigator) {
