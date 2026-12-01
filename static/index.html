@@ -156,7 +156,7 @@
         </div>
         <div>
             <div class="flex items-center justify-center space-x-2">
-                <span id="oppPopupProbBadge" class="text-[8.5px] bg-[#00d09c] text-white font-mono font-black px-2 py-0.5 rounded shadow-sm">CONFLUENCE ≥80%</span>
+                <span id="oppPopupProbBadge" class="text-[8.5px] bg-[#00d09c] text-white font-mono font-black px-2 py-0.5 rounded shadow-sm">CONFLUENCE ≥90%</span>
                 <span id="oppPopupConfluenceBadge" class="text-[8.5px] bg-slate-100 text-slate-700 font-mono font-bold px-2 py-0.5 rounded border border-slate-200">FRESH</span>
             </div>
             <div class="grid grid-cols-3 gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-[9px] mono-font">
@@ -285,7 +285,7 @@
     <div class="flex items-center space-x-2.5">  
         <img src="https://i.ibb.co/hRnBwJdv/Neon-A-Growth-Icon.png" alt="ARAF Logo" style="width: 32px; height: 32px; object-fit: contain; border-radius: 9px; border: 1px solid rgba(0,208,156,0.3);" />  
         <div>  
-            <div class="flex items-center space-x-1.5"><h1 class="text-xs sm:text-sm font-black tracking-tight text-slate-900 heading-font">ARAF <span class="text-[#00d09c]">INTELLIGENCE</span></h1></div>
+            <div class="flex items-center space-x-1.5"><h1 class="text-xs sm:text-sm font-black tracking-tight text-[#0f172a] heading-font">ARAF <span class="text-[#007f61]">INTELLIGENCE</span></h1></div>
             <p id="hudUserStatusText" class="text-[9px] text-slate-600 flex items-center font-mono mt-0.5"><span class="w-1.5 h-1.5 rounded-full bg-[#00d09c] animate-pulse mr-1"></span> <span id="hudDynamicUserName">Trader</span></p>  
         </div>  
     </div>  
@@ -328,7 +328,7 @@
     </div>  
 
     <div class="flex space-x-1.5 overflow-x-auto scrollbar-hidden py-0.5 text-[11px] font-bold" id="categoryFilterBar">
-        <button onclick="filterCategory('opportunities')" id="catBtn_opportunities" class="px-3.5 py-1.5 rounded-xl bg-[#00d09c] text-white font-black shadow-md shrink-0 transition">💎 Opportunities (70%+)</button>
+    <button onclick="filterCategory('opportunities')" id="catBtn_opportunities" class="px-3.5 py-1.5 rounded-xl bg-[#00d09c] text-white font-black shadow-md shrink-0 transition">💎 Opportunities (90%+)</button>
         <button onclick="filterCategory('gainers')" id="catBtn_gainers" class="px-3.5 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-600 shadow-sm shrink-0 transition">🚀 Top 10 Gainers</button>
         <button onclick="filterCategory('losers')" id="catBtn_losers" class="px-3.5 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-600 shadow-sm shrink-0 transition">🩸 Top 10 Losers</button>
         <button onclick="filterCategory('volume')" id="catBtn_volume" class="px-3.5 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-600 shadow-sm shrink-0 transition">📊 High Volume</button>
@@ -698,19 +698,33 @@
 
     <!-- Sub-Tab 2: Auto Trade (3 Options: ON/OFF, Daily Balance Limit, 90%+ & 100% Engine Gate) -->
     <div id="subTabContent_autotrade" class="hidden space-y-3">
-        <!-- Option 1: ON / OFF Switch -->
+        <!-- Independent market automation switches -->
         <div class="groww-card p-3.5 space-y-2.5 bg-white">
             <div class="flex items-center justify-between">
                 <div>
-                    <span class="text-[8.5px] bg-[#00d09c]/15 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold">OPTION 1 • MASTER SWITCH</span>
-                    <h4 class="text-xs font-black text-slate-900 mt-0.5 heading-font">Auto Trading ON / OFF</h4>
-                    <p class="text-[9.5px] text-slate-500">OFF থাকলে নতুন Auto ENTRY হবে না; খোলা পজিশনের SL/TP চলবে।</p>
+                    <span class="text-[8.5px] bg-[#00d09c]/15 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold">CRYPTO AUTO-TRADE</span>
+                    <h4 class="text-xs font-black text-slate-900 mt-0.5 heading-font">Crypto Auto-Trade</h4>
+                    <p class="text-[9.5px] text-slate-500">Crypto 24/7 automation; independently controlled.</p>
                 </div>
-                <span id="autoTradeSwitchStatusBadge" class="px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]">OFF</span>
+                <span id="cryptoAutoTradeStatusBadge" class="px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]">OFF</span>
             </div>
             <div class="grid grid-cols-2 gap-2 font-mono text-[10px] font-black">
-                <button type="button" onclick="toggleAutoTradeSwitch(true)" id="btnAutoTradeOn" class="py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95">ON</button>
-                <button type="button" onclick="toggleAutoTradeSwitch(false)" id="btnAutoTradeOff" class="py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95">OFF</button>
+                <button type="button" onclick="toggleMarketAutoTrade('CRYPTO', true)" id="btnCryptoAutoTradeOn" class="py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95">ON</button>
+                <button type="button" onclick="toggleMarketAutoTrade('CRYPTO', false)" id="btnCryptoAutoTradeOff" class="py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95">OFF</button>
+            </div>
+        </div>
+        <div class="groww-card p-3.5 space-y-2.5 bg-white">
+            <div class="flex items-center justify-between">
+                <div>
+                    <span class="text-[8.5px] bg-[#00d09c]/15 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold">INDIA AUTO-TRADE</span>
+                    <h4 class="text-xs font-black text-slate-900 mt-0.5 heading-font">India Auto-Trade</h4>
+                    <p class="text-[9.5px] text-slate-500">Indian market-session automation; independently controlled.</p>
+                </div>
+                <span id="indiaAutoTradeStatusBadge" class="px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]">OFF</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2 font-mono text-[10px] font-black">
+                <button type="button" onclick="toggleMarketAutoTrade('INDIA', true)" id="btnIndiaAutoTradeOn" class="py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95">ON</button>
+                <button type="button" onclick="toggleMarketAutoTrade('INDIA', false)" id="btnIndiaAutoTradeOff" class="py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95">OFF</button>
             </div>
         </div>
 
@@ -761,32 +775,6 @@
                 <span class="text-[8.5px] text-slate-500 font-mono">Theme preference syncs with your account</span>
             </div>
             <button type="button" id="themeToggleButton" aria-pressed="false" onclick="toggleTerminalTheme()" class="px-3 py-1.5 rounded-xl bg-slate-200 text-slate-800 font-black text-[10px]">Dark mode</button>
-        </div>
-
-        <div class="bg-gradient-to-br from-slate-50 to-slate-100 border border-[#00d09c]/30 rounded-2xl p-3.5 space-y-2 shadow-inner">
-            <div class="flex items-center justify-between">
-                <div class="flex items-center space-x-2">
-                    <div class="w-8 h-8 rounded-xl bg-[#00d09c]/20 text-[#00d09c] border border-[#00d09c]/40 flex items-center justify-center text-sm font-bold">
-                        <i class="fa-solid fa-id-card-clip"></i>
-                    </div>
-                    <div>
-                        <h4 id="settingsProfileName" class="text-xs font-black text-slate-900 heading-font">ARAF TRADER</h4>
-                        <span id="settingsKycBadge" class="text-[8px] bg-[#00d09c]/15 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30">KYC: PENDING</span>
-                        <div class="mt-1"><span id="settingsSubscriptionBadge" class="inline-flex rounded-full border border-slate-300 bg-slate-100 px-2.5 py-1 text-[9px] font-mono font-bold text-slate-600">Subscription status unavailable</span></div>
-                    </div>
-                </div>
-                <span class="text-[8.5px] gold-badge px-2 py-0.5 rounded-full font-mono font-bold">PRO DESK</span>
-            </div>
-            
-            <div class="bg-white border border-slate-200 rounded-xl p-2.5 flex items-center justify-between font-mono">
-                <div>
-                    <span class="text-[8px] text-slate-500 uppercase block">Permanent Trader UID:</span>
-                    <b id="settingsProfileUid" class="text-xs font-black text-[#00d09c] tracking-wider">PENDING</b>
-                </div>
-                <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('settingsProfileUid').textContent); alert('Trader UID Copied to Clipboard!');" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-[9px] border border-slate-300 active:scale-95 transition flex items-center space-x-1">
-                    <i class="fa-solid fa-copy text-[#00d09c]"></i> <span>Copy</span>
-                </button>
-            </div>
         </div>
 
         <div class="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-2.5">

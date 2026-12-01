@@ -441,7 +441,7 @@ def admin_master_cockpit(ohlcv_data: List[Dict[str, Any]],
 
     # Araf (India 16-chapter 310 topics)
     araf = compute_araf_confluence(ohlcv_data)
-    araf_eligible = araf["confluence_pct"] >= 80 and araf["direction"] != "NEUTRAL"
+    araf_eligible = araf["confluence_pct"] >= 90 and araf["direction"] != "NEUTRAL"
 
     # Aahil (Crypto 25-section 555 topics)
     aahil = compute_aahil_confluence(ohlcv_data, funding_data)

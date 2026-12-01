@@ -366,6 +366,7 @@ async def lifespan(app: FastAPI):
     app.state.coindcx_adapters = {}
     app.state.master_auditor_cache = {}
     app.state.master_auditor_verdicts = {}
+    app.state.market_master_statuses = {}
     app.state.universe_scanner = UniverseScanner()
     app.state.paper_lifecycle_ready = False
     app.state.news_engine = NewsEngine(
@@ -505,6 +506,7 @@ app.add_middleware(
 app.include_router(feeds.router)
 app.include_router(ai_guardian.router)
 app.include_router(ipo.router)
+app.include_router(ipo.api_router)
 app.include_router(terminal.router)
 app.include_router(automation.router)
 app.include_router(auth.router)

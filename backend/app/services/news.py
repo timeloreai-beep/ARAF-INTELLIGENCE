@@ -519,10 +519,12 @@ class NewsEngine:
             payload = {
                 "contents": [{"role": "user", "parts": [{"text": f"Translate this English financial news into fluent, mature, natural {lang_name}. Preserve financial terminology, numbers, and proper nouns. Do not add any commentary, explanations, or English phrases. Return only the translation.\n\nText: {text}"}]}],
             }
-            headers = {"Content-Type": "application/json"}
-            url = f"{endpoint}?key={api_key}"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
             async with _httpx_client.AsyncClient() as client:
-                resp = await client.post(url, json=payload, headers=headers, timeout=15)
+                resp = await client.post(endpoint, json=payload, headers=headers, timeout=15)
                 if resp.status_code != 200:
                     return text
                 data = resp.json()
@@ -851,12 +853,14 @@ No extra text, no formatting, no markdown."""
             payload = {
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             }
-            headers = {"Content-Type": "application/json"}
-            url = f"{endpoint}?key={api_key}"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
             # Use synchronous call for simplicity in this method
             import httpx
             with httpx.Client() as client:
-                resp = client.post(url, json=payload, headers=headers, timeout=10)
+                resp = client.post(endpoint, json=payload, headers=headers, timeout=10)
                 if resp.status_code != 200:
                     return None
                 data = resp.json()

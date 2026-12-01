@@ -9,6 +9,9 @@ class HealthResponse(BaseModel):
     environment: str
     live_trading_enabled: bool
     binance_ws_connected: bool = False
+    gemini_ai_configured: bool = False
+    five_layer_confluence_enabled: bool = True
+    price_feed_workers: list[dict] = Field(default_factory=list)
 
 
 class LoginRequest(BaseModel):

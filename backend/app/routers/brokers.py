@@ -420,30 +420,65 @@ async def shoonya_auto_login(
     database = request.app.state.database
     if not database.enabled:
         raise HTTPException(status_code=503, detail="Vault storage unavailable")
-    
-    # If credentials provided, save them to vault first
-    if body and body.uid and body.password and body.factor2:
-        payload = {
-            "shoonyaUid": body.uid.strip().upper(),
-            "shoonyaToken": "",  # Will be populated after login
-            "shoonyaPwd": body.password,
-            "shoonyaFactor2": body.factor2,
-            "shoonyaVendorCode": body.vendorCode.strip().upper() if body.vendorCode else "",
-            "shoonyaApiKey": body.apiKey.strip() if body.apiKey else "",
-        }
-        encrypted = encrypt_broker_session(str(payload))
-        await database.upsert_broker_vault(subject, "SHOONYA", encrypted)
-    
+
     vault = await database.get_broker_vault(subject, "SHOONYA")
-    if not vault:
-        raise HTTPException(status_code=404, detail="Shoonya vault not configured")
-    try:
-        decrypted = decrypt_broker_session(vault.encrypted_payload)
-        vault_data = ast.literal_eval(decrypted) if isinstance(decrypted, str) else decrypted
-    except (SyntaxError, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=500, detail="Failed to decrypt vault") from exc
-    if not isinstance(vault_data, dict):
-        raise HTTPException(status_code=500, detail="Stored Shoonya vault is invalid")
+    persist_vault = vault is not None or bool(
+        body and body.uid and body.password and body.factor2
+    )
+    if vault:
+        try:
+            decrypted = decrypt_broker_session(vault.encrypted_payload)
+            vault_data = ast.literal_eval(decrypted) if isinstance(decrypted, str) else decrypted
+        except (SyntaxError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=500, detail="Failed to decrypt vault") from exc
+        if not isinstance(vault_data, dict):
+            raise HTTPException(status_code=500, detail="Stored Shoonya vault is invalid")
+    else:
+        vault_data = {}
+
+    settings = get_settings()
+    vault_data = {
+        **vault_data,
+        "shoonyaUid": (
+            body.uid.strip().upper()
+            if body and body.uid
+            else vault_data.get("shoonyaUid") or settings.shoonya_user_id
+        ),
+        "shoonyaPwd": (
+            body.password
+            if body and body.password
+            else vault_data.get("shoonyaPwd") or settings.shoonya_password
+        ),
+        "shoonyaFactor2": (
+            body.factor2
+            if body and body.factor2
+            else vault_data.get("shoonyaFactor2") or settings.shoonya_totp_secret
+        ),
+        "shoonyaVendorCode": (
+            body.vendorCode.strip().upper()
+            if body and body.vendorCode
+            else vault_data.get("shoonyaVendorCode") or settings.shoonya_vendor_code
+        ),
+        "shoonyaApiKey": (
+            body.apiKey.strip()
+            if body and body.apiKey
+            else vault_data.get("shoonyaApiKey") or settings.shoonya_api_key
+        ),
+        "shoonyaToken": vault_data.get("shoonyaToken") or "",
+    }
+    if not all(
+        vault_data.get(field)
+        for field in ("shoonyaUid", "shoonyaPwd", "shoonyaFactor2", "shoonyaApiKey")
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Shoonya credentials are missing from the vault and server environment",
+        )
+
+    if body and body.uid and body.password and body.factor2:
+        encrypted = encrypt_broker_session(str(vault_data))
+        await database.upsert_broker_vault(subject, "SHOONYA", encrypted)
+
     redis = request.app.state.redis
     if not redis.enabled:
         raise HTTPException(status_code=503, detail="Broker session storage unavailable")
@@ -461,7 +496,7 @@ async def shoonya_auto_login(
         if not adapter.session_token:
             raise RuntimeError("Shoonya did not issue a session token")
         # Update vault with session token
-        if vault_data.get("shoonyaToken") != adapter.session_token:
+        if persist_vault and vault_data.get("shoonyaToken") != adapter.session_token:
             vault_data["shoonyaToken"] = adapter.session_token
             encrypted = encrypt_broker_session(str(vault_data))
             await database.upsert_broker_vault(subject, "SHOONYA", encrypted)
@@ -563,6 +598,9 @@ async def _cache_shoonya_session(request: Request, subject: str, adapter: Shoony
 
 
 async def _require_approved_broker_user(request: Request, subject: str) -> None:
+    claims = getattr(request.state, "auth_claims", {})
+    if subject == "master-terminal" and claims.get("role") == "master":
+        return
     database = request.app.state.database
     if not database.enabled:
         raise HTTPException(status_code=503, detail="Broker account status unavailable")

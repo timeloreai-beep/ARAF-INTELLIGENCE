@@ -31,6 +31,7 @@ def _add_summaries_to_snapshot(snapshot: dict[str, Any], engine: Any) -> dict[st
     return snapshot
 
 
+@router.get("")
 @router.get("/feed")
 async def news_feed(
     request: Request,

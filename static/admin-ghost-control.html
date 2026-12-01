@@ -211,7 +211,8 @@
                     const coindcx = service('coindcx');
                     setPill('shoonya', shoonya);
                     setPill('coindcx', coindcx);
-                    setPill('gemini-ai', data.news_providers?.gemini ? 'healthy' : 'not_configured', data.news_providers?.gemini ? 'Configured' : 'Not configured');
+                    const geminiConfigured = data.gemini_ai_configured === true || data.news_providers?.gemini === true;
+                    setPill('gemini-ai', geminiConfigured ? 'healthy' : 'not_configured', geminiConfigured ? 'CONFIGURED' : 'NOT CONFIGURED');
                 })
                 .catch(() => {
                     document.getElementById('last-updated').textContent = 'Error';
@@ -224,10 +225,11 @@
                     return r.json();
                 })
                 .then(data => {
-                    // Quant confluence - using master_statuses.araf from the local admin control API.
+                    // This is a configuration flag; per-market verdicts are shown in the master rows.
                     const qc = document.getElementById('quant-confluence');
-                    qc.className = 'pill ' + (data.master_statuses && data.master_statuses.araf ? 'healthy' : 'critical');
-                    qc.textContent = data.master_statuses && data.master_statuses.araf ? 'Active' : 'Disabled';
+                    const confluenceActive = data.five_layer_confluence_enabled === true;
+                    qc.className = 'pill ' + (confluenceActive ? 'healthy' : 'critical');
+                    qc.textContent = confluenceActive ? 'ACTIVE' : 'DISABLED';
 
                     // Auto-trade remains paper-only; eligibility is not live permission.
                     const qa = document.getElementById('quant-auto-trade');
@@ -251,9 +253,14 @@
                     Object.entries(masterStatusKeys).forEach(([elementId, statusKey]) => {
                         const pill = document.getElementById(elementId);
                         const statuses = data.master_statuses || {};
-                        if (!Object.prototype.hasOwnProperty.call(statuses, statusKey)) {
+                        const detail = data.master_status_details?.[statusKey];
+                        if (detail && detail.status === 'ACTIVE') {
+                            const eligible = detail.eligible === true;
+                            pill.className = 'pill healthy';
+                            pill.textContent = `ACTIVE • ${eligible ? 'ELIGIBLE' : 'NO TRADE'} • ${detail.score}%`;
+                        } else if (!Object.prototype.hasOwnProperty.call(statuses, statusKey)) {
                             pill.className = "pill unknown";
-                            pill.textContent = "Awaiting market data";
+                            pill.textContent = "Awaiting live scan";
                         } else {
                             const eligible = statuses[statusKey] === true;
                             pill.className = "pill " + (eligible ? "healthy" : "warning");
@@ -282,9 +289,16 @@
                 .then(data => {
                     const workers = Object.values(data.workers || {});
                     const active = workers.filter(worker => worker.connected === true).length;
-                    setPill('binance', workers.length && active === workers.length ? 'healthy' : 'warning', `${active}/${workers.length} active`);
+                    const workerStatus = workers.length && active === workers.length ? 'healthy' : 'warning';
+                    const workerLabel = workers.length ? `${active}/${workers.length} ACTIVE` : '0 workers';
+                    setPill('price-feed', workerStatus, workerLabel);
+                    const binance = workers.find(worker => worker.name === 'binance_spot');
+                    setPill('binance', binance?.connected ? 'healthy' : 'warning', binance?.connected ? 'Connected' : 'Disconnected');
                 })
-                .catch(() => setPill('binance', 'error', 'Feed health unavailable'));
+                .catch(() => {
+                    setPill('price-feed', 'error', 'Feed health unavailable');
+                    setPill('binance', 'error', 'Feed health unavailable');
+                });
         }
 
         document.getElementById('admin-login-form').addEventListener('submit', async event => {

@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,7 +9,11 @@ DEFAULT_MAX_DAILY_TRADES = 3
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        populate_by_name=True,
+    )
 
     app_env: str = "development"
     app_secret: str = ""
@@ -44,7 +48,14 @@ class Settings(BaseSettings):
     coindcx_default_leverage: int = 5
 
     news_provider_url: str = ""
-    gemini_api_key: str = ""
+    gemini_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_API_KEY",
+        ),
+    )
     admin_password: str = ""
     admin_upi_id: str = ""
     admin_name: str = ""
@@ -74,6 +85,7 @@ class Settings(BaseSettings):
     )
     background_scanning_enabled: bool = True
     background_scan_interval_seconds: int = Field(default=60, ge=15, le=900)
+    five_layer_confluence_enabled: bool = True
     shoonya_daily_login_enabled: bool = True
     india_market_holidays: str = ""
     skip_broker_kyc: bool = False

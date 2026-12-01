@@ -12,7 +12,7 @@ const FASTAPI_BASE_URL = (
 ).replace(/\/+$/, "");
 const FASTAPI_TARGET_ROUTES = Object.freeze({
     health: "/health",
-    news_feed: "/news/feed",
+    news_feed: "/news",
     ai_guardian: "/ai_guardian",
     get_risk_state: "/risk/state",
     save_master_user: "/auth/master-user",
@@ -26,10 +26,10 @@ const FASTAPI_TARGET_ROUTES = Object.freeze({
     verify_pin: "/auth/pin/verify",
     logout_session: "/auth/logout",
     login_with_trader_uid: "/auth/resolve-trader-uid",
-    ipo_feed: "/ipo/feed",
+    ipo_feed: "/api/ipo",
     ipo_news_feed: "/ipo/news_feed",
     search_stock: "/api/market/search",
-    historical_candles: "/api/market/candles",
+    historical_candles: "/feeds/candles",
     coindcx_market_feed: "/api/market/coindcx-feed",
     master_market_feed: "/api/market/master-feed",
     public_market_feed: "/api/market/public-feed",
@@ -53,6 +53,13 @@ const FASTAPI_TARGET_ROUTES = Object.freeze({
 });
 const LOCAL_TERMINAL_SETTINGS_KEY = "ARAF_TERMINAL_SETTINGS";
 const MASTER_SESSION_KEY = "ARAF_MASTER_SESSION";
+function hasFastApiSession() {
+    return Boolean(
+        auth.currentUser
+        || SESSION_VAULT.pinSessionToken
+        || sessionStorage.getItem(MASTER_SESSION_KEY)
+    );
+}
 let terminalPreferences = {
     theme: "light",
     news_lang: "en-US",
@@ -742,7 +749,7 @@ function applyRiskStateToUi(risk) {
 }
 
 function checkHardKillSwitchLock() {
-    if (auth.currentUser && (!serverRiskStateLoaded || riskPnlSyncFailed)) {
+    if (hasFastApiSession() && (!serverRiskStateLoaded || riskPnlSyncFailed)) {
         setRiskControlsDisabled(true);
         const hud = document.getElementById("hudUserStatusText");
         if (hud) hud.textContent = "Server risk status unavailable — entries blocked";
@@ -784,7 +791,7 @@ function applyHardLockUi(lossAmount) {
 }
 
 function syncDailyPnlToServer(dailyPnlInr, force = false) {
-    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !Number.isFinite(dailyPnlInr) || isPnlBreachSyncInFlight) return;
+    if (!hasFastApiSession() || !Number.isFinite(dailyPnlInr) || isPnlBreachSyncInFlight) return;
     const now = Date.now();
     if (!force && now - lastRiskPnlSyncAt < 1000) return;
     lastRiskPnlSyncAt = now;
@@ -801,6 +808,8 @@ function syncDailyPnlToServer(dailyPnlInr, force = false) {
         }
         riskPnlSyncFailed = false;
         applyRiskStateToUi(res.data.risk);
+        const hud = document.getElementById("hudUserStatusText");
+        if (hud && res.data.risk?.isHardLocked !== true) hud.textContent = "Risk Guard OK";
     }).catch(error => {
         riskPnlSyncFailed = true;
         console.error("Server risk P&L synchronization failed", error);
@@ -811,13 +820,16 @@ function syncDailyPnlToServer(dailyPnlInr, force = false) {
 }
 
 async function syncServerRiskState() {
-    if (!auth.currentUser && !SESSION_VAULT.pinSessionToken) return false;
+    if (!hasFastApiSession()) return false;
     try {
         const res = await fastApiRequest("/risk/state");
         if (!res.ok || !res.data?.risk) {
             throw new Error(res.data?.detail || `Risk state request failed (${res.status})`);
         }
+        riskPnlSyncFailed = false;
         applyRiskStateToUi(res.data.risk);
+        const hud = document.getElementById("hudUserStatusText");
+        if (hud && res.data.risk?.isHardLocked !== true) hud.textContent = "Risk Guard OK";
         return true;
     } catch (error) {
         riskPnlSyncFailed = true;
@@ -2160,18 +2172,19 @@ async function initTradingViewChart(symbolName, yahooOverride = "") {
             }
         } else {
             const apiTf = activeChartTimeframe === "15s" ? "1m" : activeChartTimeframe;
+            const chartExchange = currentActiveSymbol.split(":")[0] || "";
             const rangeMap = { "1m": "1d", "5m": "5d", "15m": "5d", "1h": "1mo", "1d": "1mo" };
             let j = null;
             if (SESSION_VAULT.shoonyaLinked && auth.currentUser) {
                 const sRes = await secureApiCall("historical_candles", {
                     method: "GET",
-                    query: `symbol=${encodeURIComponent(rawSym)}&yahooSymbol=${encodeURIComponent(activeChartYahooSymbol)}&timeframe=${apiTf}&range=${rangeMap[apiTf] || "5d"}`
+                    query: `symbol=${encodeURIComponent(rawSym)}&exchange=${encodeURIComponent(chartExchange)}&yahooSymbol=${encodeURIComponent(activeChartYahooSymbol)}&timeframe=${apiTf}&range=${rangeMap[apiTf] || "5d"}`
                 });
                 j = sRes.data;
             } else {
                 const r = await secureApiCall("historical_candles", {
                     method: "GET",
-                    query: `symbol=${encodeURIComponent(rawSym)}&yahooSymbol=${encodeURIComponent(activeChartYahooSymbol)}&timeframe=${apiTf}&range=${rangeMap[apiTf] || "5d"}`
+                    query: `symbol=${encodeURIComponent(rawSym)}&exchange=${encodeURIComponent(chartExchange)}&yahooSymbol=${encodeURIComponent(activeChartYahooSymbol)}&timeframe=${apiTf}&range=${rangeMap[apiTf] || "5d"}`
                 });
                 j = r.ok ? r.data : null;
             }
@@ -3546,7 +3559,7 @@ function enqueueOpportunities(list) {
     if (SESSION_VAULT.currentOppData?.orderKey) existingKeys.add(SESSION_VAULT.currentOppData.orderKey);
     const mapped = list
         .filter(x => x?.id && x?.expiresAt && x?.bengaliReason
-            && x.executionEligible === true && Number(x.fusionScore) >= 70
+            && x.executionEligible === true && Number(x.fusionScore) >= 90
             && !existingKeys.has(x.orderKey))
         .map(x => ({
             ...x,
@@ -3607,8 +3620,6 @@ function updateOppPopupRiskPreview() {
 
 function triggerOpportunityAlert(data) {
     SESSION_VAULT.currentOppData = data;
-    const isBuy = data.side === "BUY";
-    playOpportunitySonarBeep(isBuy ? "BUY" : "SELL");
 
     const modal = document.getElementById("opportunityPopupModal");
     document.getElementById("oppPopupQueueBadge").textContent = `QUEUE: 1/${OPPORTUNITY_QUEUE.length + 1}`;
@@ -3632,7 +3643,7 @@ function triggerOpportunityAlert(data) {
         : "--";
     document.getElementById("oppPopupProbNote").textContent = data.isDemoTest
         ? "DEMO TEST ONLY — Execution Blocked"
-        : `${Number(data.fusionScore || 0) >= 70 ? "Server-validated manual opportunity" : "তথ্যভিত্তিক সতর্কতা; ট্রেড স্কোর ৭০-এর নিচে"} • Auto-trade requires 90+ • ${data.mode || "PAPER"} • Expires in 15 seconds${data.autoTradeState ? ` • Auto: ${data.autoTradeState}` : ""}`;
+        : `${Number(data.fusionScore || 0) >= 90 ? "Server-validated manual opportunity (90+)" : "Manual opportunity requires 90+"} • Auto-trade requires 95+ • ${data.mode || "PAPER"} • Expires in 15 seconds${data.autoTradeState ? ` • Auto: ${data.autoTradeState}` : ""}`;
 
     document.getElementById("oppPopupEntry").textContent = data.entry;
     document.getElementById("oppPopupSL").textContent = data.sl;
@@ -3657,10 +3668,10 @@ function triggerOpportunityAlert(data) {
             execBtn.disabled = true;
             execBtn.className = "w-full bg-slate-200 text-slate-700 font-bold py-3 rounded-xl text-xs";
             execBtn.innerHTML = `<i class="fa-solid fa-ban mr-1"></i> <span>Demo Alert (Non-Tradable)</span>`;
-        } else if (data.executionEligible !== true || Number(data.fusionScore || 0) < 70) {
+        } else if (data.executionEligible !== true || Number(data.fusionScore || 0) < 90) {
             execBtn.disabled = true;
             execBtn.className = "w-full bg-slate-200 text-slate-500 font-bold py-3 rounded-xl text-xs cursor-not-allowed";
-            execBtn.innerHTML = `<i class="fa-solid fa-circle-info mr-1"></i> <span>তথ্যভিত্তিক • ম্যানুয়াল ট্রেডের জন্য ৭০+ প্রয়োজন</span>`;
+            execBtn.innerHTML = `<i class="fa-solid fa-circle-info mr-1"></i> <span>Manual entry requires 90+</span>`;
         } else {
             execBtn.disabled = false;
             execBtn.className = isBuy ? "w-full groww-btn-green py-3 rounded-xl text-xs font-bold" : "w-full groww-btn-red py-3 rounded-xl text-xs font-black";
@@ -3736,8 +3747,8 @@ async function executeOpportunityTradeNow() {
         dismissOpportunityPopup();
         return;
     }
-    if (opp.executionEligible !== true || Number(opp.fusionScore || 0) < 70) {
-        alert("এই সতর্কতাটি তথ্যভিত্তিক। অর্ডারের জন্য সার্ভার-যাচাইকৃত ৮০+ কনফ্লুয়েন্স প্রয়োজন।");
+    if (opp.executionEligible !== true || Number(opp.fusionScore || 0) < 90) {
+        alert("এই সতর্কতাটি তথ্যভিত্তিক। অর্ডারের জন্য সার্ভার-যাচাইকৃত ৯০+ কনফ্লুয়েন্স প্রয়োজন।");
         return;
     }
     if (!isOpportunityValid(opp)) {
@@ -4566,14 +4577,14 @@ function renderDynamicScanner(customList = null) {
     let list = [];
     if (activeCategory === "opportunities" || activeCategory === "all") {
         list = sourcePool
-            .filter(x => x.opp && x.opp.score >= 80 && (x.opp.direction === "BUY" || x.opp.direction === "SELL"))
+            .filter(x => x.opp && x.opp.score >= 90 && (x.opp.direction === "BUY" || x.opp.direction === "SELL"))
             .sort((a, b) => b.opp.score - a.opp.score);
 
         if (list.length === 0) {
             container.innerHTML = `<div class="groww-card p-6 text-center space-y-2 border border-[#00d09c]/30 bg-white">
                 <div class="w-12 h-12 rounded-2xl bg-[#00d09c]/10 text-[#00d09c] flex items-center justify-center mx-auto text-xl"><i class="fa-solid fa-shield-halved"></i></div>
-                <h4 class="text-xs font-black text-slate-900 heading-font">No ≥80% Diamond Opportunity Yet</h4>
-                <p class="text-[10px] text-slate-600 leading-relaxed">Scanned ${SCANNER_UNIVERSE_COUNT || sourcePool.length} Stocks, Indices &amp; Crypto pairs using 100+ Candlestick &amp; Quant engines. Sub-80% setups are hidden to protect your capital.</p>
+                <h4 class="text-xs font-black text-slate-900 heading-font">No ≥90% Diamond Opportunity Yet</h4>
+                <p class="text-[10px] text-slate-600 leading-relaxed">Scanned ${SCANNER_UNIVERSE_COUNT || sourcePool.length} Stocks, Indices &amp; Crypto pairs using 100+ Candlestick &amp; Quant engines. Sub-90% setups are hidden to protect your capital.</p>
                 <button onclick="runFullMarketDiamondScan(true)" class="groww-btn-green px-4 py-2 rounded-xl text-[10px] font-black shadow-md active:scale-95 transition">Re-Scan Universe Now</button>
             </div>`;
             return;
@@ -4604,7 +4615,7 @@ function renderDynamicScanner(customList = null) {
 
     container.innerHTML = headerStrip + list.map(a => {
         const opp = a.opp || null;
-        const hasStrongOpp = opp && opp.score >= 80 && (opp.direction === "BUY" || opp.direction === "SELL");
+        const hasStrongOpp = opp && opp.score >= 90 && (opp.direction === "BUY" || opp.direction === "SELL");
         const isBuy = hasStrongOpp ? opp.direction === "BUY" : a.changePct >= 0;
         const cardPulse = hasStrongOpp ? (isBuy ? "radar-blink-buy border-2 border-[#00d09c]" : "radar-blink-sell border-2 border-[#eb5b3c]") : "";
         const rvolTxt = (a.rvol !== null && a.rvol !== undefined) ? `RVOL ${a.rvol}x` : "RVOL N/A";
@@ -5350,11 +5361,11 @@ async function dispatchLiveBrokerTrade(side, overrideSymbol = null, overrideQty 
                     item.orderKey === rawSymbol &&
                     item.side === side &&
                     item.executionEligible === true &&
-                    Number(item.fusionScore) >= 70
+                    Number(item.fusionScore) >= 90
                 )
                 : null;
             if (!opportunity) {
-                if (statusBox) statusBox.textContent = "Blocked: no unexpired server-validated 70+ opportunity for this instrument and direction.";
+                if (statusBox) statusBox.textContent = "Blocked: no unexpired server-validated 90+ opportunity for this instrument and direction.";
                 return;
             }
             if (!confirm(`[SERVER-VALIDATED PAPER TRADE]\n${opportunity.symbol} ${opportunity.side} • Qty ${opportunity.quantity}\nEntry ${opportunity.entry} • SL ${opportunity.sl} • TP ${opportunity.target} • R:R ${opportunity.rrRatio}\nProceed?`)) return;
@@ -5640,11 +5651,6 @@ async function autoConnectShoonyaBroker() {
     const apiKey = document.getElementById("settingShoonyaApiKey")?.value.trim() || "";
     const btn = document.getElementById("btnShoonyaAutoConnect");
 
-    if (!password || !factor2) {
-        alert("Please enter your Shoonya Password and 6-Digit TOTP / PAN!");
-        return;
-    }
-
     if (btn) { btn.disabled = true; btn.innerHTML = `<i class="fa-solid fa-spinner animate-spin mr-1"></i> Generating Shoonya Session...`; }
 
     try {
@@ -5668,7 +5674,7 @@ async function autoConnectShoonyaBroker() {
             ]);
             alert(`✅ Shoonya Connected Successfully! Live Feed Active for ${res.data.uname}`);
         } else {
-            alert(`❌ Shoonya Login Failed: ${res.data?.error || "Check your credentials, TOTP, API Key, or Static IP Relay"}`);
+            alert(`Shoonya login failed: ${res.data?.detail || res.data?.error || "Check saved credentials or server environment configuration."}`);
         }
     } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = `<i class="fa-solid fa-bolt mr-1"></i> Auto-Generate Token &amp; Connect Shoonya`; }
@@ -5794,7 +5800,7 @@ async function saveShoonyaVaultToRamAndCloud() {
         ]);
         alert("Shoonya token encrypted & saved! Live feed activated.");
     } else {
-        alert(`Vault Error: ${res.data?.error || "Failed to save"}`);
+        alert(`Vault Error: ${res.data?.detail || res.data?.error || "Failed to save"}`);
     }
 }
 
@@ -5822,7 +5828,7 @@ async function saveCoinDcxVaultToRamAndCloud() {
         ]);
         alert("CoinDCX credentials encrypted & saved in Server Vault!");
     } else {
-        alert(`Vault Error: ${res.data?.error || "Failed to save"}`);
+        alert(`Vault Error: ${res.data?.detail || res.data?.error || "Failed to save"}`);
     }
 }
 
@@ -6072,9 +6078,7 @@ async function sendAiMessage() {
     if (res.ok && res.data?.success && res.data.reply) {
         addChatMessage("ai", res.data.reply);
     } else {
-        const asset = currentSelectedAsset || MASTER_ASSETS[0];
-        const qual = asset.dataEnvelope?.quality || "OFFLINE";
-        addChatMessage("ai", `🤖 AI Guardian: Gemini analysis temporarily unavailable (quality: ${qual}). Your query "${q.slice(0, 30)}${q.length > 30 ? "..." : ""}" has been noted. The system will process it as soon as the service is restored.`);
+        addChatMessage("ai", `Live AI analysis unavailable: ${res.data?.detail || res.data?.reply || `FastAPI request failed (${res.status || "network error"})`}`);
     }
 }
 
@@ -6619,38 +6623,52 @@ function renderAutoTradeUi() {
     const riskLocked = !serverRiskStateLoaded
         || riskPnlSyncFailed
         || SESSION_VAULT.serverRiskState?.isHardLocked === true;
-    const configured = st.enabled === true
-        && st.globalEnabled === true
-        && st.globalKillSwitch !== true
-        && !riskLocked;
-    const gated = configured && st.paperLifecycleReady !== true;
-    const on = configured && st.paperLifecycleReady === true;
+    const cryptoOn = st.crypto_enabled === true;
+    const indiaOn = st.india_enabled === true;
     const topPill = document.getElementById("autoTradeTopPill");
-    const badge = document.getElementById("autoTradeSwitchStatusBadge");
-    const btnOn = document.getElementById("btnAutoTradeOn");
-    const btnOff = document.getElementById("btnAutoTradeOff");
 
     if (topPill) {
-        topPill.textContent = riskLocked ? "AUTO: RISK LOCKED" : on ? "AUTO: ON" : gated ? "AUTO: GATED" : "AUTO: OFF";
-        topPill.className = on
-            ? "text-[8px] bg-[#00d09c] text-white font-mono px-2 py-0.5 rounded font-black"
-            : gated
+        const gate = riskLocked
+            ? "RISK LOCKED"
+            : st.globalKillSwitch === true
+                ? "KILL SWITCH"
+                : st.globalEnabled !== true || st.paperLifecycleReady !== true
+                    ? "PAPER GATED"
+                    : "READY";
+        topPill.textContent = `C:${cryptoOn ? "ON" : "OFF"} I:${indiaOn ? "ON" : "OFF"} · ${gate}`;
+        topPill.className = riskLocked || st.globalKillSwitch === true
+            ? "text-[8px] bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono px-2 py-0.5 rounded font-black border border-[#eb5b3c]/30"
+            : cryptoOn || indiaOn
                 ? "text-[8px] bg-amber-100 text-amber-700 font-mono px-2 py-0.5 rounded font-bold border border-amber-300"
-            : "text-[8px] bg-slate-100 text-slate-600 font-mono px-2 py-0.5 rounded font-bold border border-slate-200";
+                : "text-[8px] bg-slate-100 text-slate-600 font-mono px-2 py-0.5 rounded font-bold border border-slate-200";
     }
-    if (badge) {
-        badge.textContent = on ? "ON (ACTIVE)" : gated ? "ON (LIFECYCLE BLOCKED)" : "OFF";
-        badge.className = on
-            ? "px-2.5 py-1 rounded-lg bg-[#00d09c]/15 text-[#059669] font-mono font-black text-[10px]"
-            : gated
-                ? "px-2.5 py-1 rounded-lg bg-amber-100 text-amber-700 font-mono font-black text-[10px]"
-            : "px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]";
-    }
-    if (btnOn) {
-        btnOn.disabled = riskLocked || st.globalKillSwitch === true || !serverAutoTradeStateLoaded;
-        btnOn.className = on ? "py-2.5 rounded-xl groww-btn-green text-white shadow-md transition active:scale-95" : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
-    }
-    if (btnOff) btnOff.className = !on ? "py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95" : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
+    [
+        ["crypto", cryptoOn],
+        ["india", indiaOn]
+    ].forEach(([market, enabled]) => {
+        const status = document.getElementById(`${market}AutoTradeStatusBadge`);
+        const onButton = document.getElementById(`btn${market[0].toUpperCase()}${market.slice(1)}AutoTradeOn`);
+        const offButton = document.getElementById(`btn${market[0].toUpperCase()}${market.slice(1)}AutoTradeOff`);
+        if (status) {
+            status.textContent = enabled ? "ON" : "OFF";
+            status.className = enabled
+                ? "px-2.5 py-1 rounded-lg bg-[#00d09c]/15 text-[#059669] font-mono font-black text-[10px]"
+                : "px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]";
+        }
+        if (onButton) {
+            onButton.disabled = !serverAutoTradeStateLoaded
+                || riskLocked
+                || st.globalKillSwitch === true;
+            onButton.className = enabled
+                ? "py-2.5 rounded-xl groww-btn-green text-white shadow-md transition active:scale-95"
+                : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
+        }
+        if (offButton) {
+            offButton.className = !enabled
+                ? "py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95"
+                : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
+        }
+    });
 
     const budget = Number(st.dailyBudgetInr || 10000);
     const used = Number(st.usedBudgetInr || 0) + Number(st.reservedBudgetInr || 0);
@@ -6690,7 +6708,7 @@ function renderAutoTradeUi() {
 }
 
 async function syncAutoTradeState() {
-    if (!auth.currentUser && !SESSION_VAULT.pinSessionToken) return false;
+    if (!hasFastApiSession()) return false;
     try {
         const res = await fastApiRequest("/automation/settings");
         if (!res.ok || !res.data?.automation) {
@@ -6716,7 +6734,7 @@ async function syncAutoTradeState() {
 }
 
 async function pollBackendOpportunities() {
-    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !isTerminalUnlocked) return;
+    if (!hasFastApiSession() || !isTerminalUnlocked) return;
     const res = await fastApiRequest("/automation/opportunities");
     if (res.ok && Array.isArray(res.data?.opportunities)) {
         enqueueOpportunities(res.data.opportunities);
@@ -6724,7 +6742,7 @@ async function pollBackendOpportunities() {
 }
 
 async function runBackendAutomationScan() {
-    if ((!auth.currentUser && !SESSION_VAULT.pinSessionToken) || !isTerminalUnlocked || document.hidden || backendAutomationScanBusy) return;
+    if (!hasFastApiSession() || !isTerminalUnlocked || document.hidden || backendAutomationScanBusy) return;
     backendAutomationScanBusy = true;
     try {
         const scope = window.AUTO_TRADE_STATE?.allowedMarkets || "ALL";
@@ -6748,8 +6766,9 @@ async function runBackendAutomationScan() {
     }
 }
 
-async function toggleAutoTradeSwitch(enableBool) {
+async function toggleMarketAutoTrade(market, enableBool) {
     if (!checkProAccess()) return;
+    if (!["CRYPTO", "INDIA"].includes(market)) return;
     if (enableBool && (
         !serverRiskStateLoaded
         || riskPnlSyncFailed
@@ -6760,17 +6779,21 @@ async function toggleAutoTradeSwitch(enableBool) {
         alert("Server risk or kill-switch state blocks auto-trading.");
         return;
     }
-    if (enableBool && !confirm("Enable paper auto-trading?\n\nOnly server-validated opportunities scoring at least 90/100 can be considered. 70–89 scores remain manual alerts. Live broker execution remains disabled. Automatic entries remain gated until paper-position lifecycle management is ready.")) return;
+    const threshold = 95;
+    if (enableBool && !confirm(`Enable ${market} paper auto-trading?\n\nOnly server-validated opportunities scoring at least ${threshold}/100 can be considered. Manual opportunities require 90+. Live broker execution remains disabled.`)) return;
 
     const res = await fastApiRequest("/automation/settings", {
         method: "PUT",
-        body: { enabled: enableBool }
+        body: { [`${market.toLowerCase()}_enabled`]: enableBool }
     });
     if (res.ok && res.data?.automation) {
         window.AUTO_TRADE_STATE = { ...window.AUTO_TRADE_STATE, ...res.data.automation };
         renderAutoTradeUi();
     } else {
-        alert(res.data?.detail || "Failed to update Auto Trade switch.");
+        const detail = typeof res.data?.detail === "string"
+            ? res.data.detail
+            : JSON.stringify(res.data?.detail || "Request failed");
+        alert(detail);
     }
 }
 

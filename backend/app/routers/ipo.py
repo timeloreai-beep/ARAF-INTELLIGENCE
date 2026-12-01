@@ -1,9 +1,14 @@
 import logging
 import asyncio
-import json
 import hashlib
-from datetime import datetime, timedelta
+import html
+import math
+import re
+from datetime import datetime
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
+import xml.etree.ElementTree as ET
 
 import httpx
 from fastapi import APIRouter, Request, Query
@@ -12,36 +17,31 @@ from ..config import get_settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ipo", tags=["ipo"])
+api_router = APIRouter(prefix="/api", tags=["ipo"])
 
 # Data source endpoints
-NSE_IPO_URL = "https://www.nseindia.com/api/ipo-life-cycles"
-BSE_IPO_URL = "https://bseindia.com/api/ipos"
-IPOWATCH_UPCOMING = "https://api.ipowatch.in/v1/upcoming-ipos"
-IPOWATCH_GMP = "https://api.ipowatch.in/v1/gmp-live"
-IPOWATCH_SUBSCRIPTION = "https://api.ipowatch.in/v1/subscription-status"
-IPOWATCH_NEWS = "https://api.ipowatch.in/v1/ipo-news"
-
-CHITTORGARH_GMP = "https://www.chittorgarh.com/ipo/gmp/"
+NSE_IPO_URL = "https://www.nseindia.com/api/ipo-current-issue"
+NSE_HOME_URL = "https://www.nseindia.com/"
+CHITTORGARH_IPO_URL = "https://www.chittorgarh.com/report/ipo-in-india-list-main-board-sme/82/mainboard/"
+INVESTORGAIN_GMP_URL = "https://www.investorgain.com/report/live-ipo-gmp/331/ipo/"
+GOOGLE_NEWS_IPO_RSS = (
+    "https://news.google.com/rss/search?q="
+    + quote_plus("IPO India")
+    + "&hl=en-IN&gl=IN&ceid=IN:en"
+)
+ECONOMIC_TIMES_IPO_RSS = "https://economictimes.indiatimes.com/markets/ipos/rssfeeds/1468151.cms"
+ECONOMIC_TIMES_MARKETS_RSS = "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
 
 # Source priority for fallback
 SOURCE_PRIORITY = [
-    ("nse_official", "NSE Official", "https://www.nseindia.com/api/ipo-life-cycles"),
-    ("bse_official", "BSE Official", "https://bseindia.com/api/ipos"),
-    ("ipowatch", "IPOWatch", "https://api.ipowatch.in/v1/upcoming-ipos"),
-]
-
-GMP_SOURCES = [
-    ("ipowatch", "IPOWatch", "https://api.ipowatch.in/v1/gmp-live"),
-    ("chittorgarh", "Chittorgarh", "https://www.chittorgarh.com/ipo/gmp/"),
-]
-
-SUBSCRIPTION_SOURCES = [
-    ("ipowatch", "IPOWatch", "https://api.ipowatch.in/v1/subscription-status"),
-    ("nse_official", "NSE Official", "https://www.nseindia.com/api/ipo-subscription"),
+    ("nse_official", "NSE Official", NSE_IPO_URL),
+    ("chittorgarh", "Chittorgarh", CHITTORGARH_IPO_URL),
 ]
 
 NEWS_SOURCES = [
-    ("ipowatch", "IPOWatch", "https://api.ipowatch.in/v1/ipo-news"),
+    ("Google News", GOOGLE_NEWS_IPO_RSS, False),
+    ("Economic Times IPO", ECONOMIC_TIMES_IPO_RSS, True),
+    ("Economic Times Markets", ECONOMIC_TIMES_MARKETS_RSS, True),
 ]
 
 # Cache TTLs (seconds)
@@ -62,21 +62,13 @@ DEFAULT_HEADERS = {
 # Enhanced headers for Indian financial sites that require additional headers
 NSE_HEADERS = {
     **DEFAULT_HEADERS,
+    "Accept": "application/json, text/plain, */*",
     "Referer": "https://www.nseindia.com/",
     "Origin": "https://www.nseindia.com",
     "X-Requested-With": "XMLHttpRequest",
-}
-
-BSE_HEADERS = {
-    **DEFAULT_HEADERS,
-    "Referer": "https://www.bseindia.com/",
-    "Origin": "https://www.bseindia.com",
-}
-
-IPOWATCH_HEADERS = {
-    **DEFAULT_HEADERS,
-    "Referer": "https://www.ipowatch.in/",
-    "Origin": "https://www.ipowatch.in",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
 
 CHITTORGARH_HEADERS = {
@@ -85,12 +77,190 @@ CHITTORGARH_HEADERS = {
     "Origin": "https://www.chittorgarh.com",
 }
 
+INVESTORGAIN_HEADERS = {
+    **DEFAULT_HEADERS,
+    "Referer": "https://www.chittorgarh.com/",
+}
+
+RSS_HEADERS = {
+    **DEFAULT_HEADERS,
+    "Accept": "application/rss+xml, application/xml, text/xml, */*",
+}
+
 # Retry config
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 1.0
 
-logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/ipo", tags=["ipo"])
+
+class _HTMLTableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[list[list[str]]] = []
+        self._table: list[list[str]] | None = None
+        self._row: list[str] | None = None
+        self._cell_parts: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table" and self._table is None:
+            self._table = []
+            self.tables.append(self._table)
+        elif tag == "tr" and self._table is not None:
+            self._row = []
+            self._table.append(self._row)
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell_parts is not None:
+            text = " ".join(data.split())
+            if text:
+                self._cell_parts.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"td", "th"} and self._cell_parts is not None:
+            if self._row is not None:
+                self._row.append(" ".join(self._cell_parts).strip())
+            self._cell_parts = None
+        elif tag == "table":
+            self._table = None
+            self._row = None
+
+
+class _LinkHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href:
+            text = " ".join(data.split())
+            if text:
+                self._text.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._href:
+            self.links.append((self._href, " ".join(self._text).strip()))
+            self._href = None
+            self._text = []
+
+
+def _parse_chittorgarh_ipo_html(payload: str) -> list[dict]:
+    parser = _LinkHTMLParser()
+    parser.feed(payload)
+    rows = []
+    seen = set()
+    for href, title in parser.links:
+        if not re.match(r"^https?://www\.chittorgarh\.com/ipo/[^/]+-ipo/\d+/?$", href, re.I):
+            continue
+        company = re.sub(r"\s+(?:NSE|BSE)\s+SME\b.*$", "", title, flags=re.I).strip()
+        company = re.sub(r"\s+IPO$", "", company, flags=re.I).strip()
+        key = company.casefold()
+        if not company or key in seen:
+            continue
+        seen.add(key)
+        rows.append({
+            "companyName": company,
+            "issueType": "mainboard",
+            "exchange": "NSE/BSE",
+            "source": "Chittorgarh",
+        })
+    return rows
+
+
+def _parse_investorgain_gmp_html(payload: str) -> list[dict]:
+    parser = _HTMLTableParser()
+    parser.feed(payload)
+    results = []
+    seen = set()
+    for table in parser.tables:
+        if not table:
+            continue
+        headers = [re.sub(r"\s+", " ", cell).lower() for cell in table[0]]
+        name_index = next((i for i, value in enumerate(headers) if value.startswith("name")), 0)
+        gmp_index = next((i for i, value in enumerate(headers) if "gmp" in value), 1)
+        open_index = next((i for i, value in enumerate(headers) if value.startswith("open")), None)
+        close_index = next((i for i, value in enumerate(headers) if value.startswith("close")), None)
+        listing_index = next((i for i, value in enumerate(headers) if "listing" in value), None)
+        price_index = next((i for i, value in enumerate(headers) if "price" in value), None)
+        for row in table[1:]:
+            if max(name_index, gmp_index) >= len(row):
+                continue
+            company = row[name_index].strip()
+            company = re.sub(r"\s+(?:NSE|BSE)\s+SME\b.*$", "", company, flags=re.I).strip()
+            company = re.sub(r"\s+IPO(?:\s+[A-Z])?$", "", company, flags=re.I).strip()
+            gmp_text = row[gmp_index]
+            gmp_match = re.search(r"(?:₹|Rs\.?)\s*(-?\d[\d,]*(?:\.\d+)?)", gmp_text, re.I)
+            if not company or not gmp_match:
+                continue
+            key = company.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            gmp = float(gmp_match.group(1).replace(",", ""))
+            percent_match = re.search(r"\((-?\d+(?:\.\d+)?)%\)", gmp_text)
+            def value_at(index: int | None) -> str | None:
+                return row[index].strip() or None if index is not None and index < len(row) else None
+            results.append({
+                "companyName": company,
+                "gmp": gmp,
+                "gmpPercent": float(percent_match.group(1)) if percent_match else None,
+                "gmpVerified": False,
+                "gmpSources": ["investorgain"],
+                "openDate": value_at(open_index),
+                "closeDate": value_at(close_index),
+                "listingDate": value_at(listing_index),
+                "issuePrice": value_at(price_index),
+                "source": "InvestorGain",
+            })
+    return results
+
+
+def _parse_rss_items(payload: bytes, source: str, filter_ipo: bool) -> list[dict]:
+    root = ET.fromstring(payload)
+    items = []
+    terms = ("ipo", "public issue", "listing", "allotment", "grey market", "gmp")
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1].lower() != "item":
+            continue
+        fields = {
+            child.tag.rsplit("}", 1)[-1].lower(): html.unescape(child.text or "").strip()
+            for child in list(element)
+        }
+        title = fields.get("title", "")
+        description = re.sub(r"<[^>]*>", " ", fields.get("description", ""))
+        description = re.sub(r"\s+", " ", html.unescape(description)).strip()
+        if not title or (filter_ipo and not any(term in f"{title} {description}".lower() for term in terms)):
+            continue
+        link = fields.get("link") or fields.get("guid")
+        if not link:
+            continue
+        items.append({
+            "title": title,
+            "link": link,
+            "description": description,
+            "pubDate": fields.get("pubdate") or fields.get("published"),
+            "verifiedSource": source,
+            "newsSource": source,
+            "trustTier": "NEWS",
+        })
+    return items
+
+
+def _number(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 class IPODataService:
@@ -169,15 +339,6 @@ class IPODataService:
 
         return None
 
-    async def _fetch_json(self, url: str, headers: Optional[Dict] = None) -> Optional[Dict]:
-        resp = await self._fetch_with_retry(url, headers=headers)
-        if resp and resp.status_code == 200:
-            try:
-                return resp.json()
-            except Exception as e:
-                logger.warning("JSON parse failed for %s: %s", url, e)
-        return None
-
     # ===== IPO LIST FETCHING =====
 
     async def fetch_upcoming_ipos(self) -> Tuple[List[Dict], str]:
@@ -188,14 +349,12 @@ class IPODataService:
             return cached, "cached"
 
         # Try sources in priority order
-        for source_id, source_name, url in SOURCE_PRIORITY:
+        for source_id, _, _ in SOURCE_PRIORITY:
             try:
                 if source_id == "nse_official":
                     data = await self._fetch_nse_ipos()
-                elif source_id == "bse_official":
-                    data = await self._fetch_bse_ipos()
                 else:
-                    data = await self._fetch_ipowatch_upcoming()
+                    data = await self._fetch_chittorgarh_ipos()
 
                 if data:
                     await self._set_cached(cache_key, data, CACHE_TTL_UPCOMING)
@@ -209,12 +368,25 @@ class IPODataService:
     async def _fetch_nse_ipos(self) -> List[Dict]:
         """Fetch IPOs from NSE official API."""
         session = await self._get_session()
-        resp = await session.get(NSE_IPO_URL, headers=NSE_HEADERS, timeout=20)
-        if resp.status_code != 200:
+        try:
+            await session.get(
+                NSE_HOME_URL,
+                headers={**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+                timeout=20,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("NSE homepage session bootstrap failed: %s", type(exc).__name__)
+
+        resp = await self._fetch_with_retry(NSE_IPO_URL, headers=NSE_HEADERS)
+        if not resp or resp.status_code != 200:
             return []
-        data = resp.json()
-        # NSE returns array of IPO objects
-        return self._normalize_nse_ipos(data.get("data", data) if isinstance(data, dict) else data)
+        try:
+            data = resp.json()
+        except ValueError:
+            logger.warning("NSE IPO endpoint returned invalid JSON")
+            return []
+        rows = data.get("data", data) if isinstance(data, dict) else data
+        return self._normalize_nse_ipos(rows if isinstance(rows, list) else [])
 
     def _normalize_nse_ipos(self, items: List[Dict]) -> List[Dict]:
         """Normalize NSE IPO format to our standard format."""
@@ -222,189 +394,123 @@ class IPODataService:
         for item in items:
             if not isinstance(item, dict):
                 continue
+            segment = str(item.get("segment") or item.get("series") or "").upper()
+            shares_bid = _number(item.get("noOfsharesBid", item.get("noOfSharesBid")))
+            shares_offered = _number(item.get("noOfSharesOffered"))
+            subscription_pct = (
+                round(shares_bid / shares_offered * 100, 2)
+                if shares_bid is not None and shares_offered and shares_offered > 0
+                else None
+            )
             normalized.append({
                 "companyName": item.get("companyName", item.get("company", "Unknown")),
-                "issueType": item.get("issueType", "Public"),
+                "issueType": item.get("issueType", "sme" if "SME" in segment else "mainboard"),
                 "issuePrice": item.get("issuePrice", item.get("priceBand", "N/A")),
                 "priceBand": item.get("priceBand", "N/A"),
                 "lotSize": item.get("lotSize", item.get("marketLot", 0)),
-                "openDate": item.get("openDate", item.get("issueOpenDate")),
-                "closeDate": item.get("closeDate", item.get("issueCloseDate")),
+                "openDate": item.get("openDate", item.get("issueOpenDate", item.get("issueStartDate"))),
+                "closeDate": item.get("closeDate", item.get("issueCloseDate", item.get("issueEndDate"))),
                 "listingDate": item.get("listingDate", item.get("dateOfListing")),
+                "subscriptionPercent": subscription_pct,
+                "status": item.get("status"),
                 "exchange": "NSE",
                 "source": "NSE Official",
             })
         return normalized
 
-    async def _fetch_bse_ipos(self) -> List[Dict]:
-        """Fetch IPOs from BSE official API."""
-        session = await self._get_session()
-        resp = await session.get(BSE_IPO_URL, headers=BSE_HEADERS, timeout=20)
-        if resp.status_code != 200:
+    async def _fetch_chittorgarh_ipos(self) -> List[Dict]:
+        """Parse IPO links from Chittorgarh when the NSE API is unavailable."""
+        response = await self._fetch_with_retry(
+            CHITTORGARH_IPO_URL,
+            headers=CHITTORGARH_HEADERS,
+        )
+        if not response or response.status_code != 200:
             return []
-        data = resp.json()
-        return self._normalize_bse_ipos(data.get("data", data) if isinstance(data, dict) else data)
-
-    def _normalize_bse_ipos(self, items: List[Dict]) -> List[Dict]:
-        """Normalize BSE IPO format to our standard format."""
-        normalized = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            normalized.append({
-                "companyName": item.get("companyName", item.get("company", "Unknown")),
-                "issueType": item.get("issueType", "Public"),
-                "issuePrice": item.get("issuePrice", item.get("priceBand", "N/A")),
-                "priceBand": item.get("priceBand", "N/A"),
-                "lotSize": item.get("lotSize", item.get("marketLot", 0)),
-                "openDate": item.get("openDate", item.get("issueOpenDate")),
-                "closeDate": item.get("closeDate", item.get("issueCloseDate")),
-                "listingDate": item.get("listingDate", item.get("dateOfListing")),
-                "exchange": "BSE",
-                "source": "BSE Official",
-            })
-        return normalized
-
-    async def _fetch_ipowatch_upcoming(self) -> List[Dict]:
-        """Fetch from IPOWatch as fallback."""
-        data = await self._fetch_json(IPOWATCH_UPCOMING, headers=IPOWATCH_HEADERS)
-        if not data:
-            return []
-        return data.get("ipos", data.get("data", [])) if isinstance(data, dict) else []
+        return _parse_chittorgarh_ipo_html(response.text)
 
     # ===== GMP FETCHING WITH MULTI-SOURCE =====
 
     async def fetch_gmp_data(self) -> Tuple[List[Dict], str]:
-        """Fetch GMP from multiple sources with cross-verification."""
+        """Fetch live GMP rows and clearly label their single-source status."""
         cache_key = self._cache_key("gmp", "live")
         cached = await self._get_cached(cache_key)
         if cached:
             return cached, "cached"
 
-        all_gmp = {}
-        source_status = []
-
-        for source_id, source_name, url in GMP_SOURCES:
-            try:
-                if source_id == "ipowatch":
-                    data = await self._fetch_ipowatch_gmp()
-                else:
-                    data = await self._fetch_chittorgarh_gmp()
-
-                if data:
-                    for item in data:
-                        key = self._make_gmp_key(item)
-                        if key not in all_gmp:
-                            all_gmp[key] = {"sources": {}, "item": item}
-                        all_gmp[key]["sources"][source_id] = item
-                    source_status.append(source_id)
-            except Exception as e:
-                logger.warning("GMP fetch failed for %s: %s", source_id, e)
-
-        # Cross-verify: only keep items with >=2 sources or high confidence
-        verified_gmp = []
-        for key, data in all_gmp.items():
-            sources = data["sources"]
-            if len(sources) >= 2:
-                # Cross-verified - average the GMP
-                gmps = [v.get("gmp", v.get("greyMarketPrice", 0)) for v in sources.values() if v.get("gmp") or v.get("greyMarketPrice")]
-                avg_gmp = sum(gmps) / len(gmps) if gmps else 0
-                item = data["item"].copy()
-                item["gmp"] = round(avg_gmp, 2)
-                item["gmpVerified"] = True
-                item["gmpSources"] = list(sources.keys())
-            elif sources:
-                # Single source
-                item = data["item"].copy()
-                item["gmpVerified"] = False
-                item["gmpSources"] = list(sources.keys())
-            else:
-                continue
-            verified_gmp.append(item)
-
-        status = "healthy" if verified_gmp else "no_data"
-        await self._set_cached(cache_key, verified_gmp, CACHE_TTL_LIVE)
-        return verified_gmp, status
-
-    async def _fetch_ipowatch_gmp(self) -> List[Dict]:
-        data = await self._fetch_json(IPOWATCH_GMP, headers=IPOWATCH_HEADERS)
-        if not data:
-            return []
-        return data.get("gmpData", data.get("data", [])) if isinstance(data, dict) else []
-
-    async def _fetch_chittorgarh_gmp(self) -> List[Dict]:
-        """Fetch GMP from Chittorgarh (HTML parsing needed)."""
-        # For now, return empty - would need HTML parsing
-        # Could use: https://www.chittorgarh.com/ipo/gmp/
-        data = await self._fetch_json(CHITTORGARH_GMP, headers=CHITTORGARH_HEADERS)
-        if not data:
-            return []
-        return data if isinstance(data, list) else []
+        try:
+            response = await self._fetch_with_retry(
+                INVESTORGAIN_GMP_URL,
+                headers=INVESTORGAIN_HEADERS,
+            )
+            data = (
+                _parse_investorgain_gmp_html(response.text)
+                if response and response.status_code == 200
+                else []
+            )
+        except (httpx.HTTPError, ValueError, UnicodeError) as exc:
+            logger.warning("InvestorGain GMP fetch failed: %s", type(exc).__name__)
+            data = []
+        status = "single_source" if data else "no_data"
+        await self._set_cached(cache_key, data, CACHE_TTL_LIVE)
+        return data, status
 
     def _make_gmp_key(self, item: Dict) -> str:
         """Create unique key for GMP deduplication."""
         name = item.get("companyName", item.get("company", item.get("name", "")))
-        return hashlib.md5(name.lower().strip().encode()).hexdigest()[:16]
+        normalized = re.sub(r"\b(?:limited|ltd|private|pvt|ipo)\b", " ", name.lower())
+        normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+        return hashlib.md5(normalized.encode()).hexdigest()[:16]
 
     # ===== SUBSCRIPTION STATUS =====
 
     async def fetch_subscription_status(self) -> List[Dict]:
-        """Fetch subscription status from multiple sources."""
+        """Expose subscription ratios included in the live NSE IPO response."""
         cache_key = self._cache_key("subscription", "status")
         cached = await self._get_cached(cache_key)
         if cached:
             return cached
 
-        all_subs = {}
-        for source_id, source_name, url in SUBSCRIPTION_SOURCES:
-            try:
-                if source_id == "ipowatch":
-                    data = await self._fetch_ipowatch_subscription()
-                else:
-                    data = await self._fetch_nse_subscription()
-
-                for sub in data:
-                    key = sub.get("companyName", "").strip().lower()
-                    if key and key not in all_subs:
-                        all_subs[key] = sub
-            except Exception as e:
-                logger.warning("Subscription fetch failed for %s: %s", source_id, e)
-
-        return list(all_subs.values())
-
-    async def _fetch_ipowatch_subscription(self) -> List[Dict]:
-        data = await self._fetch_json(IPOWATCH_SUBSCRIPTION, headers=IPOWATCH_HEADERS)
-        if not data:
-            return []
-        return data.get("subscriptions", data.get("data", [])) if isinstance(data, dict) else []
-
-    async def _fetch_nse_subscription(self) -> List[Dict]:
-        """Fetch NSE official subscription data."""
-        # NSE has subscription API but requires session
-        return []
+        ipos, _ = await self.fetch_upcoming_ipos()
+        subscriptions = [
+            {
+                "companyName": item["companyName"],
+                "subscriptionPercent": item["subscriptionPercent"],
+                "status": item.get("status"),
+                "source": item.get("source", "NSE Official"),
+            }
+            for item in ipos
+            if item.get("subscriptionPercent") is not None
+        ]
+        await self._set_cached(cache_key, subscriptions, CACHE_TTL_SUBSCRIPTION)
+        return subscriptions
 
     # ===== IPO NEWS =====
 
     async def fetch_ipo_news(self, lang: str = "en") -> List[Dict]:
-        """Fetch IPO news with optional translation."""
+        """Fetch IPO RSS stories with Google News and Economic Times fallbacks."""
         cache_key = self._cache_key("news", lang)
         cached = await self._get_cached(cache_key)
         if cached:
             return cached
 
+        responses = await asyncio.gather(
+            *(
+                self._fetch_with_retry(url, headers=RSS_HEADERS)
+                for _, url, _ in NEWS_SOURCES
+            ),
+            return_exceptions=True,
+        )
         items = []
-        for source_id, source_name, url in NEWS_SOURCES:
+        for (source, _, filter_ipo), response in zip(NEWS_SOURCES, responses):
+            if isinstance(response, Exception):
+                logger.warning("IPO news fetch failed for %s: %s", source, type(response).__name__)
+                continue
+            if not response or response.status_code != 200:
+                continue
             try:
-                params = {"lang": lang} if source_id == "ipowatch" else {}
-                headers = IPOWATCH_HEADERS if source_id == "ipowatch" else DEFAULT_HEADERS
-                data = await self._fetch_json(url, headers=headers, params={"lang": lang} if source_id == "ipowatch" else None)
-                if data:
-                    news_items = data.get("news", data.get("data", [])) if isinstance(data, dict) else []
-                    for item in news_items:
-                        item["newsSource"] = source_id
-                        items.append(item)
-            except Exception as e:
-                logger.warning("News fetch failed for %s: %s", source_id, e)
+                items.extend(_parse_rss_items(response.content, source, filter_ipo))
+            except ET.ParseError:
+                logger.warning("Invalid IPO RSS XML from %s", source)
 
         # Deduplicate by title similarity
         seen_titles = set()
@@ -467,10 +573,16 @@ class IPODataService:
                 sub_key = item.get("companyName", "").strip().lower()
                 sub = sub_lookup.get(sub_key, {})
                 sub_pct = sub.get("subscriptionPercent", sub.get("subscription", 0)) or 0
-                sub_status = (
-                    "Open" if sub_pct > 0 and sub_pct < 100
-                    else "Closed" if sub_pct >= 100 else "Not subscribed"
-                )
+                issue_status = str(item.get("status") or "").lower()
+                if issue_status == "active":
+                    sub_status = "Open"
+                elif issue_status in {"closed", "completed", "listed"}:
+                    sub_status = "Closed"
+                else:
+                    sub_status = (
+                        "Open" if sub_pct > 0 and sub_pct < 100
+                        else "Closed" if sub_pct >= 100 else "Not subscribed"
+                    )
 
                 # Format price band
                 band = item.get("issuePrice", item.get("priceBand", item.get("priceBand", "N/A")))
@@ -549,6 +661,11 @@ async def ipo_feed(request: Request) -> dict:
     return await service.get_full_feed()
 
 
+@api_router.get("/ipo", response_model=dict)
+async def api_ipo_feed(request: Request) -> dict:
+    return await ipo_feed(request)
+
+
 @router.get("/gmp", response_model=dict)
 async def ipo_gmp(request: Request) -> dict:
     """Get live GMP data only."""
@@ -575,6 +692,7 @@ async def ipo_subscription(request: Request) -> dict:
 
 
 @router.get("/news_feed", response_model=dict)
+@router.get("/news", response_model=dict)
 async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
     """Fetch IPO news feed in specified language."""
     service = get_ipo_service(request)
@@ -582,7 +700,7 @@ async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
     return {
         "success": True,
         "items": items,
-        "serverTranslated": tl not in ("en", "en-US"),
+        "serverTranslated": False,
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -596,16 +714,47 @@ async def ipo_health(request: Request) -> dict:
     # Check each source
     checks = [
         ("nse", NSE_IPO_URL),
-        ("bse", BSE_IPO_URL),
-        ("ipowatch", IPOWATCH_UPCOMING),
-        ("gmp", IPOWATCH_GMP),
+        ("chittorgarh_fallback", CHITTORGARH_IPO_URL),
+        ("investorgain_gmp", INVESTORGAIN_GMP_URL),
+        ("google_news_rss", GOOGLE_NEWS_IPO_RSS),
+        ("economic_times_ipo_rss", ECONOMIC_TIMES_IPO_RSS),
+        ("economic_times_rss", ECONOMIC_TIMES_MARKETS_RSS),
     ]
 
     for name, url in checks:
         try:
             session = await service._get_session()
-            resp = await session.get(url, headers=DEFAULT_HEADERS, timeout=10)
-            results[name] = {"status": "ok" if resp.status_code == 200 else "degraded", "code": resp.status_code}
+            is_nse = name == "nse"
+            headers = NSE_HEADERS if is_nse else (
+                INVESTORGAIN_HEADERS
+                if name == "investorgain_gmp"
+                else CHITTORGARH_HEADERS
+                if name == "chittorgarh_fallback"
+                else RSS_HEADERS
+            )
+            if is_nse:
+                await session.get(
+                    NSE_HOME_URL,
+                    headers={**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+                    timeout=10,
+                )
+            resp = await session.get(url, headers=headers, timeout=10)
+            valid = resp.status_code == 200
+            if is_nse and valid:
+                try:
+                    body = resp.json()
+                    valid = isinstance(body, list) or isinstance(body, dict) and isinstance(body.get("data"), list)
+                except ValueError:
+                    valid = False
+            elif name.endswith("_rss") and valid:
+                try:
+                    ET.fromstring(resp.content)
+                except ET.ParseError:
+                    valid = False
+            results[name] = {
+                "status": "ok" if valid else "degraded",
+                "code": resp.status_code,
+            }
         except Exception as e:
             results[name] = {"status": "down", "error": str(e)}
 

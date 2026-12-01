@@ -214,10 +214,11 @@ class ShoonyaAdapter(BrokerAdapter):
         if not isinstance(data, dict):
             raise RuntimeError("Shoonya returned an invalid authentication response")
         if data.get("stat") != "Ok" or not data.get("susertoken"):
-            error_msg = str(data.get("emsg", "")).lower()
+            error_msg = str(data.get("emsg", "")).strip()
             if any(term in error_msg for term in self.CONFLICT_DETECTION_TERMS):
                 self._set_conflict_detected()
-            raise RuntimeError("Shoonya authentication failed; check broker credentials and TOTP")
+            detail = error_msg or "Shoonya rejected the authentication request"
+            raise RuntimeError(f"Shoonya authentication failed: {detail}")
         self.session_token = data["susertoken"]
         self._reset_reconnect_state()
         if self.redis and self.redis.enabled:

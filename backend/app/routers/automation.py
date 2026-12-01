@@ -814,6 +814,56 @@ async def scan_for_opportunities(
                             "human_confirmation_required": True,
                         },
                     }
+                master_statuses = getattr(request.app.state, "market_master_statuses", {})
+                status_timestamp = datetime.now(timezone.utc).isoformat()
+                if payload.market == "CRYPTO":
+                    status_updates = {
+                        "aahil": (
+                            master_result["direction"] == candidate_side
+                            and master_result["confluence_pct"] >= 90,
+                            master_result["confluence_pct"],
+                            master_result["direction"],
+                        ),
+                        "auto_crypto": (
+                            auto_eligible,
+                            auto_result["aahil_confluence"],
+                            auto_result["direction"],
+                        ),
+                        "manual_father": (
+                            manual_eligible,
+                            manual_result["adjusted_score"],
+                            manual_result["direction"],
+                        ),
+                    }
+                else:
+                    status_updates = {
+                        "araf": (
+                            master_result["direction"] == candidate_side
+                            and master_result["confluence_pct"] >= 90,
+                            master_result["confluence_pct"],
+                            master_result["direction"],
+                        ),
+                        "auto_indian": (
+                            auto_eligible,
+                            auto_result["confluence_pct"],
+                            auto_result["direction"],
+                        ),
+                        "manual_mother": (
+                            manual_eligible,
+                            manual_result["adjusted_score"],
+                            manual_result["direction"],
+                        ),
+                    }
+                for status_key, (eligible, score, direction) in status_updates.items():
+                    master_statuses[status_key] = {
+                        "eligible": bool(eligible),
+                        "score": int(score),
+                        "direction": direction,
+                        "market": payload.market,
+                        "status": "ACTIVE",
+                        "updated_at": status_timestamp,
+                    }
+                request.app.state.market_master_statuses = master_statuses
                 report["masterName"] = "Aahil" if payload.market == "CRYPTO" else "Araf"
                 report["masterConfluence"] = master_score
                 report["masterAuditors"] = auditor_results
@@ -1070,7 +1120,7 @@ async def claim_opportunity(
     ):
         raise HTTPException(
             status_code=403,
-            detail={"code": "CONFLUENCE_BELOW_EXECUTION_THRESHOLD", "minimum_score": 70},
+            detail={"code": "CONFLUENCE_BELOW_EXECUTION_THRESHOLD", "minimum_score": 90},
         )
     opportunity = await _hub(request).claim(subject, opportunity_id)
     if not opportunity:

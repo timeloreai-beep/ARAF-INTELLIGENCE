@@ -1,6 +1,8 @@
 import logging
-import json
 import asyncio
+from typing import Any
+
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
@@ -78,13 +80,15 @@ async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str, max_r
     """Call Gemini API with Bengali enforcement via retry."""
     endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     api_key = settings.gemini_api_key
-    headers = {"Content-Type": "application/json"}
-    url = f"{endpoint}?key={api_key}"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
 
     for attempt in range(max_retries):
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        async with __import__("httpx").AsyncClient() as client:
-            resp = await client.post(url, json=payload, headers=headers, timeout=20)
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.post(endpoint, json=payload, headers=headers)
             if resp.status_code != 200:
                 if attempt == max_retries - 1:
                     raise RuntimeError(f"Gemini API failed: {resp.status_code}")
@@ -126,8 +130,7 @@ async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str, max_r
 
         return reply
 
-    # Return best attempt even if Bengali check didn't pass
-    return reply
+    raise RuntimeError("Gemini did not return a response in the requested language")
 
 
 @router.post("", response_model=dict)
@@ -158,12 +161,9 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
 
         return JSONResponse(content={"success": True, "reply": reply})
 
-    except Exception as e:
+    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError) as e:
         logger.warning("AI Guardian Gemini request failed: %s", e)
-        # Context-aware error without canned fallback strings
-        asset = context.get("asset", "the market")
-        regime = context.get("regime", "unknown")
         return JSONResponse(
             status_code=502,
-            content={"success": False, "reply": f"Unable to fetch live analysis for {asset} at this time. Regime: {regime}."},
+            content={"success": False, "detail": "Live Gemini analysis is unavailable"},
         )

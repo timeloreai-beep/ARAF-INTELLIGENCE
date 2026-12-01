@@ -110,6 +110,7 @@ async def get_control(
             raise HTTPException(status_code=503, detail="Admin control persistence is unavailable") from exc
     
     master_statuses = {}
+    master_status_details = getattr(request.app.state, "market_master_statuses", {})
     master_status_keys = {
         "Araf": "araf",
         "Aahil": "aahil",
@@ -129,9 +130,11 @@ async def get_control(
             ):
                 latest_audits[status_key] = (timestamp, result)
     master_statuses = {
-        status_key: result.get("eligible") is True
-        for status_key, (_, result) in latest_audits.items()
+        status_key: status.get("eligible") is True
+        for status_key, status in master_status_details.items()
     }
+    for status_key, (_, result) in latest_audits.items():
+        master_statuses.setdefault(status_key, result.get("eligible") is True)
     
     return {
         "success": True,
@@ -145,7 +148,10 @@ async def get_control(
             "max_daily_loss_amount": settings.max_daily_loss_amount,
         },
         "live_trading_enabled": settings.live_trading_enabled,
-        "master_statuses": master_statuses,  # New: 6 master gate statuses
+        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
+        "master_statuses": master_statuses,
+        "master_status_details": master_status_details,
     }
 
 
@@ -482,60 +488,42 @@ async def activate_user_by_custom_months(
 
 
 @activation_router.get("/control", include_in_schema=False)
-async def activation_control() -> dict:
+async def activation_control(request: Request) -> dict:
     """Admin control status via /api/admin/control."""
     settings = get_settings()
-    database = None
-    try:
-        from ..dependencies import get_database
-        db_dep = get_database()
-        database = db_dep if hasattr(db_dep, 'enabled') else None
-    except Exception:
-        database = None
-    
-    auto_trade_enabled = False
-    global_kill_switch = False
-    master_statuses = {
-        "araf": False,
-        "aahil": False,
-        "auto_indian": False,
-        "auto_crypto": False,
-        "manual_mother": False,
-        "manual_father": False,
-    }
-    
-    live_trading_enabled = settings.live_trading_enabled if settings else False
-    
+    database = request.app.state.database
+    control = None
     if database and database.enabled:
         try:
             control = await database.get_admin_control()
-            if control:
-                auto_trade_enabled = bool(control.auto_trade_enabled)
-                global_kill_switch = bool(control.global_kill_switch)
-                master_statuses = {
-                    "araf": control.master_araf if hasattr(control, 'master_araf') else False,
-                    "aahil": control.master_aahil if hasattr(control, 'master_aahil') else False,
-                    "auto_indian": control.auto_indian_evaluate if hasattr(control, 'auto_indian_evaluate') else False,
-                    "auto_crypto": control.master_crypto if hasattr(control, 'master_crypto') else False,
-                    "manual_mother": control.manual_mother_evaluate if hasattr(control, 'manual_mother_evaluate') else False,
-                    "manual_father": False,
-                }
-        except Exception:
-            pass
-    
+        except (SQLAlchemyError, RuntimeError) as exc:
+            logger.exception("Could not load persisted controls for activation status")
+            raise HTTPException(
+                status_code=503,
+                detail="Admin control persistence is unavailable",
+            ) from exc
+
+    details = getattr(request.app.state, "market_master_statuses", {})
+    master_statuses = {
+        key: value.get("eligible") is True
+        for key, value in details.items()
+    }
     return {
         "success": True,
-        "auto_trade_enabled": auto_trade_enabled,
-        "global_kill_switch": global_kill_switch,
-        "kill_switch_reason": "ADMIN_CONTROL",
-        "updated_at": None,
+        "auto_trade_enabled": bool(control and control.auto_trade_enabled),
+        "global_kill_switch": bool(control and control.global_kill_switch),
+        "kill_switch_reason": control.kill_switch_reason if control else None,
+        "updated_at": control.updated_at if control else None,
         "limits": {
-            "max_daily_trades": 100,
-            "max_per_trade_risk_pct": 2.0,
-            "max_daily_loss_amount": 2500,
+            "max_daily_trades": min(settings.max_daily_trades, APEX_MAX_DAILY_SETUPS),
+            "max_per_trade_risk_pct": settings.max_per_trade_risk_pct,
+            "max_daily_loss_amount": settings.max_daily_loss_amount,
         },
-        "live_trading_enabled": live_trading_enabled,
+        "live_trading_enabled": settings.live_trading_enabled,
+        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
         "master_statuses": master_statuses,
+        "master_status_details": details,
     }
 
 
@@ -896,12 +884,19 @@ async def integration_health(
         },
     ]
     news = request.app.state.news_engine.snapshot()
+    price_feed_manager = getattr(request.app.state, "price_feed_manager", None)
+    workers = price_feed_manager.get_worker_stats() if price_feed_manager else []
+    news_providers = dict(news["providers"])
+    news_providers["gemini"] = bool(settings.gemini_api_key.strip())
     return {
         "success": True,
         "checked_at": datetime.now(timezone.utc),
         "services": services,
-        "news_providers": news["providers"],
+        "news_providers": news_providers,
         "live_trading_enabled": settings.live_trading_enabled,
+        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
+        "price_feed_workers": workers,
     }
 
 
