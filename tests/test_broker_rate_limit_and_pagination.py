@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import time
 
@@ -96,6 +98,44 @@ def test_coindcx_balance_reads_spot_inr_and_futures_wallets(monkeypatch):
         "linked": True,
         "status": "LIVE",
     }
+
+
+def test_coindcx_signs_exact_compact_request_body(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        coindcx_api_key=" test-key ",
+        coindcx_api_secret=" test-secret ",
+    )
+    monkeypatch.setattr(coindcx, "get_settings", lambda: settings)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    adapter = CoinDCXAdapter(transport=httpx.MockTransport(respond))
+    adapter.rate_limit_backoff.wait_before_request = AsyncMock()
+    adapter.rate_limit_backoff.handle_response = AsyncMock()
+
+    asyncio.run(adapter.get_balance())
+
+    assert adapter.api_key == "test-key"
+    assert adapter.api_secret == "test-secret"
+    assert len(requests) == 2
+    for request in requests:
+        raw_body = request.content.decode("utf-8")
+        expected_body = json.dumps(
+            json.loads(raw_body),
+            separators=(",", ":"),
+        )
+        expected_signature = hmac.new(
+            b"test-secret",
+            raw_body.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        assert raw_body == expected_body
+        assert request.headers["Content-Type"] == "application/json"
+        assert request.headers["X-AUTH-SIGNATURE"] == expected_signature
 
 
 def test_coindcx_balance_preserves_api_error_and_redacts_key(monkeypatch):

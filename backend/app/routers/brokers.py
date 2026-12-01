@@ -445,8 +445,35 @@ async def save_broker_vault(
         vault_payload = dict(payload.payload)
         if payload.broker == "COINDCX":
             settings = get_settings()
-            api_key = str(vault_payload.get("coindcxKey") or settings.coindcx_api_key).strip()
-            api_secret = str(vault_payload.get("coindcxSecret") or settings.coindcx_api_secret).strip()
+            stored_credentials = {}
+            if vault_payload.pop("use_env_fallback", False):
+                stored_vault = await _get_broker_vault(request, subject, "COINDCX")
+                if stored_vault:
+                    try:
+                        stored_credentials = ast.literal_eval(
+                            decrypt_broker_session(stored_vault.encrypted_payload)
+                        )
+                    except (SyntaxError, ValueError, RuntimeError) as exc:
+                        logger.warning("Stored CoinDCX credentials could not be decrypted")
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Stored CoinDCX credentials are invalid",
+                        ) from exc
+                    if not isinstance(stored_credentials, dict):
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Stored CoinDCX credentials are invalid",
+                        )
+            api_key = str(
+                vault_payload.get("coindcxKey")
+                or stored_credentials.get("coindcxKey")
+                or settings.coindcx_api_key
+            ).strip()
+            api_secret = str(
+                vault_payload.get("coindcxSecret")
+                or stored_credentials.get("coindcxSecret")
+                or settings.coindcx_api_secret
+            ).strip()
             if not api_key:
                 raise HTTPException(status_code=400, detail="Missing COINDCX_API_KEY")
             if not api_secret:

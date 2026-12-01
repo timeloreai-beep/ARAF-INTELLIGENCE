@@ -2,20 +2,37 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import NoReturn
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 GEMINI_MODEL_PRIORITY = (
-    "gemini-3-flash-preview",
     "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
     "gemini-flash-latest",
+    "gemini-2.5-flash",
 )
-GEMINI_REQUEST_TIMEOUT_SECONDS = 8.0
+GEMINI_REQUEST_TIMEOUT_SECONDS = 15.0
 _GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+class GeminiAPIError(RuntimeError):
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        model: str,
+        attempts: list[dict[str, str | int]],
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+        self.model = model
+        self.attempts = attempts
 
 
 def _extract_text(payload: object) -> str:
@@ -34,15 +51,59 @@ def _extract_text(payload: object) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
+def _google_error_message(response: httpx.Response, api_key: str) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        message = response.text.strip() or "Google returned an empty error response"
+    if api_key:
+        message = message.replace(api_key, "[REDACTED]")
+    return message[:2000]
+
+
+def _raise_failure(
+    attempts: list[dict[str, str | int]],
+    api_key: str,
+) -> NoReturn:
+    safe_attempts = [
+        {
+            **attempt,
+            "message": str(attempt["message"]).replace(api_key, "[REDACTED]")
+            if api_key
+            else str(attempt["message"]),
+        }
+        for attempt in attempts
+    ]
+    if safe_attempts:
+        last = safe_attempts[-1]
+        raise GeminiAPIError(
+            status_code=int(last["status_code"]),
+            message=str(last["message"]),
+            model=str(last["model"]),
+            attempts=safe_attempts,
+        )
+    raise GeminiAPIError(
+        status_code=502,
+        message="Gemini request failed before receiving a Google response",
+        model="unknown",
+        attempts=[],
+    )
+
+
 async def generate_content_async(
     api_key: str,
     prompt: str,
     *,
     validate: Callable[[str], bool] | None = None,
 ) -> str:
+    api_key = api_key.strip()
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-    failures: list[str] = []
+    failures: list[dict[str, str | int]] = []
     async with httpx.AsyncClient(timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as client:
         for model in GEMINI_MODEL_PRIORITY:
             try:
@@ -53,17 +114,33 @@ async def generate_content_async(
                     timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
                 )
                 if response.status_code != 200:
-                    failures.append(f"{model}:HTTP {response.status_code}")
+                    message = _google_error_message(response, api_key)
+                    failures.append({
+                        "model": model,
+                        "status_code": response.status_code,
+                        "message": message,
+                    })
+                    logger.warning(
+                        "Gemini request failed model=%s status=%s message=%s",
+                        model,
+                        response.status_code,
+                        message,
+                    )
                     continue
                 text = _extract_text(response.json())
                 if not text or (validate is not None and not validate(text)):
-                    failures.append(f"{model}:empty or invalid response")
+                    failures.append({
+                        "model": model,
+                        "status_code": 502,
+                        "message": "Google returned empty or invalid content",
+                    })
                     continue
                 return text
             except (httpx.HTTPError, TimeoutError, ValueError, TypeError) as exc:
-                failures.append(f"{model}:{type(exc).__name__}")
-                logger.warning("Gemini request failed for %s: %s", model, type(exc).__name__)
-    raise RuntimeError("All Gemini model attempts failed: " + ", ".join(failures))
+                message = f"{type(exc).__name__}: {exc}".replace(api_key, "[REDACTED]")
+                failures.append({"model": model, "status_code": 502, "message": message})
+                logger.warning("Gemini request failed model=%s message=%s", model, message)
+    _raise_failure(failures, api_key)
 
 
 def generate_content_sync(
@@ -72,9 +149,10 @@ def generate_content_sync(
     *,
     validate: Callable[[str], bool] | None = None,
 ) -> str:
+    api_key = api_key.strip()
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-    failures: list[str] = []
+    failures: list[dict[str, str | int]] = []
     with httpx.Client(timeout=GEMINI_REQUEST_TIMEOUT_SECONDS) as client:
         for model in GEMINI_MODEL_PRIORITY:
             try:
@@ -85,14 +163,30 @@ def generate_content_sync(
                     timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
                 )
                 if response.status_code != 200:
-                    failures.append(f"{model}:HTTP {response.status_code}")
+                    message = _google_error_message(response, api_key)
+                    failures.append({
+                        "model": model,
+                        "status_code": response.status_code,
+                        "message": message,
+                    })
+                    logger.warning(
+                        "Gemini request failed model=%s status=%s message=%s",
+                        model,
+                        response.status_code,
+                        message,
+                    )
                     continue
                 text = _extract_text(response.json())
                 if not text or (validate is not None and not validate(text)):
-                    failures.append(f"{model}:empty or invalid response")
+                    failures.append({
+                        "model": model,
+                        "status_code": 502,
+                        "message": "Google returned empty or invalid content",
+                    })
                     continue
                 return text
             except (httpx.HTTPError, TimeoutError, ValueError, TypeError) as exc:
-                failures.append(f"{model}:{type(exc).__name__}")
-                logger.warning("Gemini request failed for %s: %s", model, type(exc).__name__)
-    raise RuntimeError("All Gemini model attempts failed: " + ", ".join(failures))
+                message = f"{type(exc).__name__}: {exc}".replace(api_key, "[REDACTED]")
+                failures.append({"model": model, "status_code": 502, "message": message})
+                logger.warning("Gemini request failed model=%s message=%s", model, message)
+    _raise_failure(failures, api_key)

@@ -49,8 +49,10 @@ class CoinDCXAdapter(BrokerAdapter):
         on_reconnect: Callable[[CoinDCXAdapter], Awaitable[None]] | None = None,
     ) -> None:
         settings = get_settings()
-        self.api_key = api_key if api_key is not None else settings.coindcx_api_key
-        self.api_secret = api_secret if api_secret is not None else settings.coindcx_api_secret
+        self.api_key = str(api_key if api_key is not None else settings.coindcx_api_key).strip()
+        self.api_secret = str(
+            api_secret if api_secret is not None else settings.coindcx_api_secret
+        ).strip()
         self.on_reconnect = on_reconnect
         self.transport = transport
         self._connection_state = ConnectionState.DISCONNECTED
@@ -116,15 +118,16 @@ class CoinDCXAdapter(BrokerAdapter):
             return False
         try:
             payload = {"timestamp": int(time.time() * 1000)}
-            signature = self._signature(payload)
+            raw_body, signature = self._signed_payload(payload)
             async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/users/balances",
-                    json=payload,
+                    content=raw_body,
                     headers={
                         "X-AUTH-APIKEY": self.api_key,
                         "X-AUTH-SIGNATURE": signature,
+                        "Content-Type": "application/json",
                     },
                 )
             await self.rate_limit_backoff.handle_response(response)
@@ -229,11 +232,14 @@ class CoinDCXAdapter(BrokerAdapter):
                 logger.exception("CoinDCX watchdog error: %s", exc)
                 await asyncio.sleep(5)
 
-    def _signature(self, payload: dict[str, Any]) -> str:
+    def _signed_payload(self, payload: dict[str, Any]) -> tuple[str, str]:
         if not self.api_secret:
             raise RuntimeError("COINDCX_API_SECRET is required")
-        body = json.dumps(payload, separators=(",", ":"))
-        return hmac.new(self.api_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+        raw_body = json.dumps(payload, separators=(",", ":"))
+        signature = hmac.new(
+            self.api_secret.encode(), raw_body.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return raw_body, signature
 
     def _check_api_response(self, response: httpx.Response) -> Any:
         try:
@@ -322,16 +328,17 @@ class CoinDCXAdapter(BrokerAdapter):
                 "take_profit_price": kwargs.get("take_profit"),
             },
         }
-        signature = self._signature(payload)
+        raw_body, signature = self._signed_payload(payload)
         try:
             async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/derivatives/futures/orders/create",
-                    json=payload,
+                    content=raw_body,
                     headers={
                         "X-AUTH-APIKEY": self.api_key,
                         "X-AUTH-SIGNATURE": signature,
+                        "Content-Type": "application/json",
                     },
                 )
             await self.rate_limit_backoff.handle_response(response)
@@ -363,15 +370,16 @@ class CoinDCXAdapter(BrokerAdapter):
                     "page": str(page),
                     "size": str(self.POSITION_PAGE_SIZE),
                 }
-                signature = self._signature(payload)
+                raw_body, signature = self._signed_payload(payload)
                 try:
                     await self.rate_limit_backoff.wait_before_request()
                     response = await client.post(
                         f"{self.BASE_URL}/exchange/v1/derivatives/futures/positions",
-                        json=payload,
+                        content=raw_body,
                         headers={
                             "X-AUTH-APIKEY": self.api_key,
                             "X-AUTH-SIGNATURE": signature,
+                            "Content-Type": "application/json",
                         },
                     )
                     await self.rate_limit_backoff.handle_response(response)
@@ -411,15 +419,16 @@ class CoinDCXAdapter(BrokerAdapter):
         spot_balance = 0.0
         inr_balance = 0.0
         payload = {"timestamp": int(time.time() * 1000)}
-        signature = self._signature(payload)
+        raw_body, signature = self._signed_payload(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
             await self.rate_limit_backoff.wait_before_request()
             response = await client.post(
                 f"{self.BASE_URL}/exchange/v1/users/balances",
-                json=payload,
+                content=raw_body,
                 headers={
                     "X-AUTH-APIKEY": self.api_key,
                     "X-AUTH-SIGNATURE": signature,
+                    "Content-Type": "application/json",
                 },
             )
             await self.rate_limit_backoff.handle_response(response)
@@ -441,15 +450,16 @@ class CoinDCXAdapter(BrokerAdapter):
 
         futures_balance = 0.0
         payload = {"timestamp": int(time.time() * 1000)}
-        signature = self._signature(payload)
+        raw_body, signature = self._signed_payload(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
             await self.rate_limit_backoff.wait_before_request()
             response = await client.post(
                 f"{self.BASE_URL}/exchange/v1/derivatives/futures/wallets",
-                json=payload,
+                content=raw_body,
                 headers={
                     "X-AUTH-APIKEY": self.api_key,
                     "X-AUTH-SIGNATURE": signature,
+                    "Content-Type": "application/json",
                 },
             )
             await self.rate_limit_backoff.handle_response(response)

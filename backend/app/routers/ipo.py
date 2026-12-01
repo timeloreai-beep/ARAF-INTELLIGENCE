@@ -14,6 +14,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Query
 
 from ..config import get_settings
+from ..services.gemini import GeminiAPIError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ipo", tags=["ipo"])
@@ -817,38 +818,66 @@ async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
     items = await service.fetch_ipo_news("en")
     engine = getattr(request.app.state, "news_engine", None)
     translated_count = 0
-    if language != "en" and engine and engine.settings.gemini_api_key:
-        semaphore = asyncio.Semaphore(4)
+    translation_errors = []
+    if language != "en" and engine and str(engine.settings.gemini_api_key or "").strip():
+        semaphore = asyncio.Semaphore(3)
+        batch_size = 8
 
-        async def translate_item(item: dict) -> int:
-            async def translate_field(field: str) -> tuple[str, str] | None:
-                text = str(item.get(field) or "").strip()
-                if not text:
-                    return None
-                async with semaphore:
-                    translated = await engine._gemini_translate_async(text, language)
-                if translated and translated != text:
-                    return field, translated
-                return None
+        async def translate_batch(
+            start: int,
+            source_items: list[dict],
+        ) -> tuple[int, list[dict[str, str]] | None]:
+            fields = [
+                {
+                    "title": str(item.get("title") or "").strip(),
+                    "summary": str(item.get("summary") or item.get("description") or "").strip(),
+                }
+                for item in source_items
+            ]
+            async with semaphore:
+                try:
+                    translations = await engine._gemini_translate_batch_async(fields, language)
+                except GeminiAPIError as exc:
+                    error = {
+                        "item_index": start,
+                        "item_count": len(source_items),
+                        "language": language,
+                        "status_code": exc.status_code,
+                        "message": exc.message,
+                        "model": exc.model,
+                        "attempts": exc.attempts,
+                    }
+                    translation_errors.append(error)
+                    logger.error("IPO news batch translation failed: %s", error)
+                    return start, None
+            return start, translations
 
-            translations = await asyncio.gather(
-                *(translate_field(field) for field in ("title", "summary"))
-            )
-            for translation in translations:
-                if translation:
-                    field, translated = translation
+        batches = await asyncio.gather(*(
+            translate_batch(start, items[start:start + batch_size])
+            for start in range(0, len(items), batch_size)
+        ))
+        for start, translations in batches:
+            if translations is None:
+                continue
+            for offset, translation in enumerate(translations):
+                item = items[start + offset]
+                for field, translated in translation.items():
+                    if not translated:
+                        continue
                     item[f"{field}_{language}"] = translated
+                    translated_count += 1
                     if field == "summary":
                         item[f"description_{language}"] = translated
-            return sum(1 for translation in translations if translation)
-
-        translated_count = sum(await asyncio.gather(
-            *(translate_item(item) for item in items[:15])
-        ))
+    elif language != "en":
+        translation_errors.append({
+            "status_code": 503,
+            "message": "Gemini API key not configured",
+        })
     return {
         "success": True,
         "items": items,
         "serverTranslated": language == "en" or translated_count > 0,
+        "translationErrors": translation_errors,
         "timestamp": datetime.now().isoformat(),
     }
 

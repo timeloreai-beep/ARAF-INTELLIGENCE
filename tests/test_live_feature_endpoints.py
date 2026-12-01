@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from backend.app.services.automation import OpportunityHub
 from backend.app.services.catalogue import InstrumentCatalogue
 from backend.app.services.news import NewsEngine
 from backend.app.services.risk import RiskGuardian
+from backend.app.services.gemini import GeminiAPIError
 from backend.app import security
 
 
@@ -22,6 +24,72 @@ class _DisabledRedis:
 
 class _DisabledDatabase:
     enabled = False
+
+
+def test_market_news_translation_failure_preserves_items_and_google_error():
+    class NewsEngine:
+        settings = SimpleNamespace(gemini_api_key="test-key")
+
+        async def _gemini_translate_batch_async(self, items, target_lang):
+            raise GeminiAPIError(
+                429,
+                "Quota exceeded",
+                "gemini-2.5-flash",
+                [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+            )
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(news_engine=NewsEngine()))
+    )
+    payload = news.TranslateRequest(
+        items=[{"title": "Headline one"}, {"title": "Headline two"}],
+        target_langs=["bn"],
+        fields=["title"],
+    )
+
+    response = asyncio.run(news.translate_news(payload, request, _subject="translation-user"))
+
+    assert response.success is False
+    assert [item["title"] for item in response.items] == ["Headline one", "Headline two"]
+    assert response.errors[0]["status_code"] == 429
+    assert response.errors[0]["message"] == "Quota exceeded"
+
+
+def test_market_translation_endpoint_translates_every_item_and_full_summary():
+    translated_batches = []
+
+    class NewsEngine:
+        settings = SimpleNamespace(gemini_api_key="test-key")
+
+        async def _gemini_translate_batch_async(self, items, target_lang):
+            assert target_lang == "bn"
+            translated_batches.append(items)
+            return [
+                {field: f"বাংলা: {text}" for field, text in item.items()}
+                for item in items
+            ]
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(news_engine=NewsEngine()))
+    )
+    source_items = [
+        {"title": f"Headline {index}", "summary": f"Complete summary for item {index}."}
+        for index in range(20)
+    ]
+    payload = news.TranslateRequest(
+        items=source_items,
+        target_langs=["bn"],
+        fields=["title", "summary"],
+    )
+
+    response = asyncio.run(news.translate_news(payload, request, _subject="translation-user"))
+
+    assert response.success is True
+    assert len(response.items) == len(source_items)
+    assert len(translated_batches) == 3
+    assert [len(batch) for batch in translated_batches] == [8, 8, 4]
+    assert all("বাংলা:" in item["title_bn"] for item in response.items)
+    assert all("বাংলা:" in item["summary_bn"] for item in response.items)
 
 
 def _rss_response(title: str, url: str, description: str, published: str) -> bytes:
@@ -95,7 +163,16 @@ def test_master_password_routes_cover_news_search_and_paper_automation(monkeypat
         assert language == "bn"
         return f"বাংলা অনুবাদ: {text}"
 
-    news_engine._gemini_translate_async = translate
+    async def translate_batch(items, language):
+        return [
+            {
+                field: await translate(text, language)
+                for field, text in item.items()
+            }
+            for item in items
+        ]
+
+    news_engine._gemini_translate_batch_async = translate_batch
 
     class FakeIpoService:
         async def fetch_ipo_news(self, language):
@@ -179,8 +256,9 @@ def test_master_password_routes_cover_news_search_and_paper_automation(monkeypat
     assert {"MACRO", "MARKET"} <= {item["eventCategory"] for item in market_items}
     assert all(item["summary"].count(".") >= 2 for item in market_items)
     translated_items = translated_market_news.json()["items"]
-    assert any("বাংলা" in item.get("title_bn", "") for item in translated_items)
-    assert any("বাংলা" in item.get("summary_bn", "") for item in translated_items)
+    assert len(translated_items) == len(market_items)
+    assert all("বাংলা" in item.get("title_bn", "") for item in translated_items)
+    assert all("বাংলা" in item.get("summary_bn", "") for item in translated_items)
 
     assert ipo_news.status_code == 200
     ipo_item = ipo_news.json()["items"][0]

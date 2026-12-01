@@ -1,10 +1,13 @@
 import asyncio
 from types import SimpleNamespace
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from backend.app.routers import ai_guardian
 from backend.app.services import news
 from backend.app.services import gemini
-from backend.app.services.gemini import GEMINI_MODEL_PRIORITY
+from backend.app.services.gemini import GEMINI_MODEL_PRIORITY, GeminiAPIError
 
 
 class _Response:
@@ -104,6 +107,8 @@ def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypat
             self.status_code = status_code
 
         def json(self):
+            if self.status_code != 200:
+                return {"error": {"message": f"Google error {self.status_code}"}}
             return {
                 "candidates": [{
                     "content": {"parts": [{"text": "Live model answer"}]}
@@ -114,7 +119,7 @@ def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypat
         calls = []
 
         def __init__(self, *args, **kwargs):
-            assert kwargs["timeout"] == 8
+            assert kwargs["timeout"] == 15
 
         async def __aenter__(self):
             return self
@@ -124,8 +129,8 @@ def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypat
 
         async def post(self, url, **kwargs):
             self.calls.append((url, kwargs))
-            assert kwargs["timeout"] == 8
-            status_codes = [404, 429, 500, 503, 200]
+            assert kwargs["timeout"] == 15
+            status_codes = [404, 429, 500, 503, 404, 200]
             return StatusResponse(status_codes[len(self.calls) - 1])
 
     FallbackClient.calls = []
@@ -142,6 +147,179 @@ def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypat
         for call in FallbackClient.calls
     ]
     assert reply == "Live model answer"
-    assert attempted_models == list(GEMINI_MODEL_PRIORITY[:5])
+    assert attempted_models == list(GEMINI_MODEL_PRIORITY)
     for url, options in FallbackClient.calls:
         _assert_key_is_header_not_query((url, options))
+
+
+def test_bengali_translation_uses_clean_payload_and_retries_non_bengali_reply(monkeypatch):
+    class TranslationResponse:
+        status_code = 200
+
+        def __init__(self, text):
+            self.text = text
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": self.text}]}}]}
+
+    class TranslationClient:
+        calls = []
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs["timeout"] == 15
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return TranslationResponse(
+                "English only" if len(self.calls) == 1 else "বাংলা অনুবাদ"
+            )
+
+    TranslationClient.calls = []
+    monkeypatch.setattr(gemini.httpx, "AsyncClient", TranslationClient)
+    engine = news.NewsEngine.__new__(news.NewsEngine)
+    engine.settings = SimpleNamespace(gemini_api_key="AQ.test-key")
+
+    translated = asyncio.run(engine._gemini_translate_async("Market update", "bn"))
+
+    assert translated == "বাংলা অনুবাদ"
+    assert len(TranslationClient.calls) == 2
+    for _, options in TranslationClient.calls:
+        _assert_key_is_header_not_query((_, options))
+        assert set(options["json"]) == {"contents"}
+        assert options["json"]["contents"][0]["role"] == "user"
+        assert "thinkingConfig" not in options["json"]
+        assert "systemInstruction" not in options["json"]
+
+
+def test_gemini_batch_translates_titles_and_summaries_together(monkeypatch):
+    class BatchResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": (
+                                '{"items":['
+                                '{"id":0,"title":"বাংলা শিরোনাম","summary":"আজ বাজারে ইতিবাচক গতি দেখা গেছে।"},'
+                                '{"id":1,"title":"বাংলা খবর","summary":"বিনিয়োগকারীরা নতুন তথ্য পর্যালোচনা করেছেন।"}'
+                                ']}'
+                            )
+                        }]
+                    }
+                }]
+            }
+
+    class BatchClient:
+        calls = []
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs["timeout"] == 15
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return BatchResponse()
+
+    BatchClient.calls = []
+    monkeypatch.setattr(gemini.httpx, "AsyncClient", BatchClient)
+    engine = news.NewsEngine.__new__(news.NewsEngine)
+    engine.settings = SimpleNamespace(gemini_api_key="AQ.test-key")
+
+    result = asyncio.run(engine._gemini_translate_batch_async(
+        [
+            {"title": "Market headline", "summary": "Market summary one."},
+            {"title": "IPO headline", "summary": "IPO summary two."},
+        ],
+        "bn",
+    ))
+
+    assert result == [
+        {"title": "বাংলা শিরোনাম", "summary": "আজ বাজারে ইতিবাচক গতি দেখা গেছে।"},
+        {"title": "বাংলা খবর", "summary": "বিনিয়োগকারীরা নতুন তথ্য পর্যালোচনা করেছেন।"},
+    ]
+    assert len(BatchClient.calls) == 1
+    _, options = BatchClient.calls[0]
+    _assert_key_is_header_not_query(BatchClient.calls[0])
+    assert set(options["json"]) == {"contents"}
+    prompt = options["json"]["contents"][0]["parts"][0]["text"]
+    assert "Market headline" in prompt
+    assert "Market summary one." in prompt
+    assert "IPO headline" in prompt
+    assert "IPO summary two." in prompt
+
+
+def test_gemini_reports_google_status_and_message_without_api_key(monkeypatch):
+    class ErrorResponse:
+        status_code = 429
+        text = '{"error":{"message":"Quota exceeded: AQ.test-key"}}'
+
+        def json(self):
+            return {"error": {"message": "Quota exceeded: AQ.test-key"}}
+
+    class ErrorClient:
+        calls = []
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs["timeout"] == 15
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return ErrorResponse()
+
+    ErrorClient.calls = []
+    monkeypatch.setattr(gemini.httpx, "AsyncClient", ErrorClient)
+
+    try:
+        asyncio.run(gemini.generate_content_async("AQ.test-key", "prompt"))
+    except GeminiAPIError as exc:
+        assert exc.status_code == 429
+        assert exc.message == "Quota exceeded: [REDACTED]"
+        assert exc.attempts[-1]["status_code"] == 429
+    else:
+        raise AssertionError("Gemini API failure was not surfaced")
+
+    assert len(ErrorClient.calls) == len(GEMINI_MODEL_PRIORITY)
+    for _, options in ErrorClient.calls:
+        assert options["headers"]["x-goog-api-key"] == "AQ.test-key"
+        assert set(options["json"]) == {"contents"}
+
+
+def test_ai_guardian_returns_exact_gemini_http_failure(monkeypatch):
+    async def fail_request(*args, **kwargs):
+        raise GeminiAPIError(
+            429,
+            "Quota exceeded",
+            "gemini-2.5-flash",
+            [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+        )
+
+    monkeypatch.setattr(ai_guardian, "get_settings", lambda: SimpleNamespace(gemini_api_key="test-key"))
+    monkeypatch.setattr(ai_guardian, "_call_gemini_with_bengali", fail_request)
+    app = FastAPI()
+    app.include_router(ai_guardian.router)
+
+    with TestClient(app) as client:
+        response = client.post("/ai_guardian", json={"query": "Explain the market"})
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Quota exceeded"
+    assert response.json()["attempts"][0]["status_code"] == 429

@@ -781,6 +781,79 @@ def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(m
     }
 
 
+def test_coindcx_vault_fallback_reuses_stored_credentials(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(brokers, "get_settings", lambda: settings)
+    verified_credentials = []
+
+    async def get_balance(self):
+        verified_credentials.append((self.api_key, self.api_secret))
+        return {
+            "spot_wallet_usdt": 0,
+            "futures_wallet_usdt": 0,
+            "inr_deposit": 0,
+            "linked": True,
+            "status": "LIVE",
+        }
+
+    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_balance", get_balance)
+
+    class DisabledDatabase:
+        enabled = False
+
+    app = _client(
+        authenticated=False,
+        database=DisabledDatabase(),
+        redis=SimpleNamespace(enabled=False),
+    )
+    with TestClient(app) as client:
+        master_login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        headers = {
+            "Authorization": f"Bearer {master_login.json()['access_token']}"
+        }
+        saved = client.post(
+            "/brokers/vault/save",
+            headers=headers,
+            json={
+                "broker": "COINDCX",
+                "payload": {
+                    "coindcxKey": "vault-api-key",
+                    "coindcxSecret": "vault-api-secret",
+                },
+            },
+        )
+        fallback = client.post(
+            "/brokers/vault/save",
+            headers=headers,
+            json={
+                "broker": "COINDCX",
+                "payload": {
+                    "coindcxKey": "",
+                    "coindcxSecret": "",
+                    "use_env_fallback": True,
+                },
+            },
+        )
+
+    assert saved.status_code == 200
+    assert fallback.status_code == 200
+    assert verified_credentials == [
+        ("vault-api-key", "vault-api-secret"),
+        ("vault-api-key", "vault-api-secret"),
+    ]
+
+
 def test_master_mode_coindcx_vault_returns_exact_wallet_api_error(monkeypatch):
     settings = Settings(
         _env_file=None,

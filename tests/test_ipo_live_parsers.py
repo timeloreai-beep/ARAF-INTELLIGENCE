@@ -120,9 +120,12 @@ def test_ipo_news_route_translates_title_and_full_summary(monkeypatch):
     class FakeNewsEngine:
         settings = SimpleNamespace(gemini_api_key="test-key")
 
-        async def _gemini_translate_async(self, text, target_lang):
+        async def _gemini_translate_batch_async(self, items, target_lang):
             assert target_lang == "bn"
-            return f"বাংলা: {text}"
+            return [
+                {field: f"বাংলা: {text}" for field, text in item.items()}
+                for item in items
+            ]
 
     app = FastAPI()
     app.include_router(ipo.router)
@@ -139,6 +142,83 @@ def test_ipo_news_route_translates_title_and_full_summary(monkeypatch):
         "বাংলা: Investors can apply for shares through Friday."
     )
     assert result["items"][0]["description_bn"] == result["items"][0]["summary_bn"]
+
+
+def test_ipo_news_translation_failure_keeps_original_items_visible(monkeypatch):
+    from backend.app.services.gemini import GeminiAPIError
+
+    class FakeIpoService:
+        async def fetch_ipo_news(self, lang):
+            return [
+                {"title": "IPO headline one", "summary": "First summary."},
+                {"title": "IPO headline two", "summary": "Second summary."},
+            ]
+
+    class FakeNewsEngine:
+        settings = SimpleNamespace(gemini_api_key="test-key")
+
+        async def _gemini_translate_batch_async(self, items, target_lang):
+            raise GeminiAPIError(
+                429,
+                "Quota exceeded",
+                "gemini-2.5-flash",
+                [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+            )
+
+    app = FastAPI()
+    app.include_router(ipo.router)
+    app.state.news_engine = FakeNewsEngine()
+    monkeypatch.setattr(ipo, "get_ipo_service", lambda request: FakeIpoService())
+
+    response = TestClient(app).get("/ipo/news?tl=bn")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["serverTranslated"] is False
+    assert [item["title"] for item in result["items"]] == [
+        "IPO headline one",
+        "IPO headline two",
+    ]
+    assert result["translationErrors"][0]["status_code"] == 429
+    assert result["translationErrors"][0]["message"] == "Quota exceeded"
+
+
+def test_ipo_news_translation_covers_all_items_beyond_first_batch(monkeypatch):
+    batches = []
+
+    class FakeIpoService:
+        async def fetch_ipo_news(self, lang):
+            return [
+                {"title": f"IPO headline {index}", "summary": f"Full IPO summary {index}."}
+                for index in range(20)
+            ]
+
+    class FakeNewsEngine:
+        settings = SimpleNamespace(gemini_api_key="test-key")
+
+        async def _gemini_translate_batch_async(self, items, target_lang):
+            assert target_lang == "bn"
+            batches.append(items)
+            return [
+                {field: f"বাংলা: {text}" for field, text in item.items()}
+                for item in items
+            ]
+
+    app = FastAPI()
+    app.include_router(ipo.router)
+    app.state.news_engine = FakeNewsEngine()
+    monkeypatch.setattr(ipo, "get_ipo_service", lambda request: FakeIpoService())
+
+    response = TestClient(app).get("/ipo/news?tl=bn")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["serverTranslated"] is True
+    assert len(result["items"]) == 20
+    assert len(batches) == 3
+    assert [len(batch) for batch in batches] == [8, 8, 4]
+    assert all("বাংলা:" in item["title_bn"] for item in result["items"])
+    assert all("বাংলা:" in item["summary_bn"] for item in result["items"])
 
 
 def test_ipo_news_enriches_short_rss_summary_from_publisher_metadata(monkeypatch):

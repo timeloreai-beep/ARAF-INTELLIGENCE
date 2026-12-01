@@ -125,17 +125,20 @@ async def _load_persisted_settings(request: Request, subject: str) -> dict:
     database = request.app.state.database
     settings = await _hub(request).get_settings(subject)
     redis = getattr(request.app.state, "redis", None)
-    has_redis_fallback = False
+    cached = None
     if redis and redis.enabled:
         try:
-            cached = await redis.get_json(_settings_cache_key(subject))
-            if isinstance(cached, dict):
-                settings.update(cached)
-                has_redis_fallback = True
+            cache_value = await redis.get_json(_settings_cache_key(subject))
+            if isinstance(cache_value, dict):
+                cached = cache_value
         except (RedisError, ValueError):
             logger.exception("Could not load cached automation settings")
     fallback_subjects = getattr(request.app.state, "automation_settings_memory_fallback", set())
-    if not database.enabled or has_redis_fallback or subject in fallback_subjects:
+    if not database.enabled:
+        if cached is not None:
+            settings.update(cached)
+        return settings
+    if subject in fallback_subjects:
         return settings
     try:
         record = await database.get_user_preferences(subject)
@@ -145,6 +148,8 @@ async def _load_persisted_settings(request: Request, subject: str) -> dict:
     stored = (record.preferences or {}).get("automation", {}) if record else {}
     if isinstance(stored, dict):
         settings.update(stored)
+    elif cached is not None:
+        settings.update(cached)
     await _hub(request).set_settings(subject, settings)
     return settings
 

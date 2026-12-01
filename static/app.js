@@ -5816,11 +5816,22 @@ async function saveShoonyaVaultToRamAndCloud() {
 async function saveCoinDcxVaultToRamAndCloud() {
     const keyEl = document.getElementById("settingCoinDcxKey");
     const secEl = document.getElementById("settingCoinDcxSecret");
-    const coindcxKey = keyEl?.value.trim() || "";
-    const coindcxSecret = secEl?.value.trim() || "";
+    const readCredential = (input) => {
+        const value = input?.value.trim() || "";
+        return value && !/^•+$/.test(value) ? value : "";
+    };
+    const coindcxKey = readCredential(keyEl);
+    const coindcxSecret = readCredential(secEl);
     const res = await secureApiCall("save_broker_vault", {
         method: "POST",
-        jsonBody: { broker: "COINDCX", payload: { coindcxKey, coindcxSecret } }
+        jsonBody: {
+            broker: "COINDCX",
+            payload: {
+                coindcxKey,
+                coindcxSecret,
+                use_env_fallback: !coindcxKey || !coindcxSecret
+            }
+        }
     });
     if (res.ok && res.data?.success && res.data?.verified === true) {
         SESSION_VAULT.coindcxLinked = true;
@@ -6423,26 +6434,30 @@ async function translateClientSideFallback(text, targetLang) {
 }
 
 async function setNewsDigestLanguage(langCode) {
-    SESSION_VAULT.newsLang = langCode;
-    terminalPreferences.news_lang = langCode;
-    void saveTerminalPreferences();
     const shortMap = { "en-US": "en", "bn-IN": "bn", "hi-IN": "hi", "gu-IN": "gu", "mr-IN": "mr", "ta-IN": "ta" };
+    const supportedLanguages = ["en", "bn", "hi", "gu", "mr", "ta"];
+    const tl = shortMap[langCode] || (supportedLanguages.includes(langCode) ? langCode : "en");
+    const normalizedLangCode = tl === "en" ? "en-US" : `${tl}-IN`;
+    SESSION_VAULT.newsLang = normalizedLangCode;
+    terminalPreferences.news_lang = normalizedLangCode;
+    void saveTerminalPreferences();
     Object.entries(shortMap).forEach(([full, s]) => {
         const btn = document.getElementById(`btnNewsLang_${s}`);
-        if (btn) btn.className = full === langCode ? "px-2 py-0.5 rounded bg-[#00d09c] text-white font-black" : "px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-bold";
+        if (btn) btn.className = full === normalizedLangCode ? "px-2 py-0.5 rounded bg-[#00d09c] text-white font-black" : "px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-bold";
     });
 
-    const tl = shortMap[langCode] || "en";
     renderFilteredNews();
     if (tl !== "en" && allFetchedNewsItems.length > 0) {
         const res = await secureApiCall("translate_text", {
             method: "POST",
-            timeoutMs: 60000,
+            timeoutMs: 180000,
             jsonBody: {
-                items: allFetchedNewsItems.slice(0, 15).map(item => ({
+                items: allFetchedNewsItems.map(item => ({
                     title: item.title,
                     summary: item.summary,
-                    description: item.description
+                    description: item.description && item.description !== item.summary
+                        ? item.description
+                        : undefined
                 })),
                 target_langs: [tl],
                 fields: ["title", "summary", "description"]
@@ -6460,7 +6475,10 @@ async function setNewsDigestLanguage(langCode) {
                 });
             });
         } else {
-            console.warn("News translation is unavailable; original headlines and summaries remain visible.");
+            console.warn(
+                "News translation failed; original headlines and summaries remain visible.",
+                res.data?.errors || res.data?.detail || res.status
+            );
         }
     } else {
         allFetchedNewsItems.forEach(item => {
@@ -6875,7 +6893,7 @@ async function runBackendAutomationScan() {
 
 async function toggleMarketAutoTrade(market, enableBool) {
     const masterSession = Boolean(sessionStorage.getItem(MASTER_SESSION_KEY));
-    if (!masterSession && !checkProAccess()) return;
+    if (enableBool && !masterSession && !checkProAccess()) return;
     if (!["CRYPTO", "INDIA"].includes(market)) return;
     if (enableBool && (
         !serverAutoTradeStateLoaded
@@ -6888,14 +6906,23 @@ async function toggleMarketAutoTrade(market, enableBool) {
     const threshold = 95;
     if (enableBool && !confirm(`Enable ${market} paper auto-trading?\n\nOnly server-validated opportunities scoring at least ${threshold}/100 can be considered. Manual opportunities require 90+. Live broker execution remains disabled.`)) return;
 
+    const key = `${market.toLowerCase()}_enabled`;
+    const camelKey = `${market.toLowerCase()}Enabled`;
+    const previousEnabled = window.AUTO_TRADE_STATE?.[key] === true
+        || window.AUTO_TRADE_STATE?.[camelKey] === true;
+    window.AUTO_TRADE_STATE = {
+        ...window.AUTO_TRADE_STATE,
+        [key]: enableBool,
+        [camelKey]: enableBool
+    };
+    renderAutoTradeUi();
+
     try {
         const res = await fastApiRequest("/automation/status", {
             method: "PUT",
             body: { [`${market.toLowerCase()}_enabled`]: enableBool }
         });
         const automation = res.data?.automation || res.data?.status;
-        const key = `${market.toLowerCase()}_enabled`;
-        const camelKey = `${market.toLowerCase()}Enabled`;
         if (!res.ok || !automation || (automation[key] ?? automation[camelKey]) !== enableBool) {
             const detail = typeof res.data?.detail === "string"
                 ? res.data.detail
@@ -6910,6 +6937,12 @@ async function toggleMarketAutoTrade(market, enableBool) {
         };
         renderAutoTradeUi();
     } catch (error) {
+        window.AUTO_TRADE_STATE = {
+            ...window.AUTO_TRADE_STATE,
+            [key]: previousEnabled,
+            [camelKey]: previousEnabled
+        };
+        renderAutoTradeUi();
         alert(`Auto-trade ${enableBool ? "enable" : "disable"} failed: ${error.message || error}`);
         await syncAutoTradeState();
     }
@@ -7018,7 +7051,7 @@ async function fetchRealIpoNews() {
     const res = await secureApiCall("ipo_news_feed", {
         method: "GET",
         query: `tl=${encodeURIComponent(activeIpoNewsLang)}`,
-        timeoutMs: 60000
+        timeoutMs: 180000
     });
     if (requestSequence !== ipoNewsRequestSequence) return;
     if (!res.ok || !res.data?.success || !Array.isArray(res.data.items) || res.data.items.length === 0) {
@@ -7029,10 +7062,16 @@ async function fetchRealIpoNews() {
     }
 
     box.innerHTML = "";
-    if (activeIpoNewsLang !== "en" && res.data.serverTranslated !== true) {
+    if (
+        activeIpoNewsLang !== "en"
+        && (res.data.serverTranslated !== true || res.data.translationErrors?.length)
+    ) {
         const translationNotice = document.createElement("p");
         translationNotice.className = "text-[9px] text-amber-700 font-mono text-center py-1";
-        translationNotice.textContent = "Translation unavailable; showing the original IPO headlines and summaries.";
+        const translationError = res.data.translationErrors?.[0];
+        translationNotice.textContent = translationError
+            ? `Translation failed (Gemini HTTP ${translationError.status_code}): ${translationError.message}. Original IPO news remains visible.`
+            : "Translation unavailable; showing the original IPO headlines and summaries.";
         box.appendChild(translationNotice);
     }
     res.data.items.forEach(item => {

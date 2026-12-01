@@ -6,6 +6,7 @@ from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 from ..dependencies import current_subject
+from ..services.gemini import GeminiAPIError
 
 router = APIRouter(prefix="/news", tags=["news"])
 logger = logging.getLogger(__name__)
@@ -20,6 +21,7 @@ class TranslateRequest(BaseModel):
 class TranslateResponse(BaseModel):
     success: bool
     items: List[dict]
+    errors: List[dict] = Field(default_factory=list)
 
 
 def _add_summaries_to_snapshot(snapshot: dict[str, Any], engine: Any) -> dict[str, Any]:
@@ -110,43 +112,66 @@ async def translate_news(
 ) -> TranslateResponse:
     """Translate news items to target languages using Gemini Flash."""
     engine = request.app.state.news_engine
-    if not engine.settings.gemini_api_key:
-        return TranslateResponse(success=False, items=payload.items)
-    
-    semaphore = asyncio.Semaphore(4)
-
-    async def translate_item(item: dict) -> tuple[dict, int]:
-        translated_item = dict(item)
-        jobs = [
-            (lang, field, str(item.get(field) or "").strip())
-            for lang in payload.target_langs
-            for field in payload.fields
-            if str(item.get(field) or "").strip()
-        ]
-
-        async def translate_field(lang: str, field: str, text: str) -> tuple[str, str] | None:
-            async with semaphore:
-                try:
-                    translated = await engine._gemini_translate_async(text, lang)
-                except RuntimeError as exc:
-                    logger.warning("News translation failed for %s/%s: %s", lang, field, exc)
-                    return None
-            if translated and translated != text:
-                return f"{field}_{lang}", translated
-            return None
-
-        translations = await asyncio.gather(
-            *(translate_field(lang, field, text) for lang, field, text in jobs)
+    if not str(engine.settings.gemini_api_key or "").strip():
+        return TranslateResponse(
+            success=False,
+            items=payload.items,
+            errors=[{"status_code": 503, "message": "Gemini API key not configured"}],
         )
-        translated_count = 0
-        for translation in translations:
-            if translation:
-                key, value = translation
-                translated_item[key] = value
-                translated_count += 1
-        return translated_item, translated_count
+    
+    semaphore = asyncio.Semaphore(3)
+    errors = []
+    translated_items = [dict(item) for item in payload.items]
+    batch_size = 8
 
-    results = await asyncio.gather(*(translate_item(item) for item in payload.items))
-    translated_items = [item for item, _ in results]
-    translated_count = sum(count for _, count in results)
-    return TranslateResponse(success=translated_count > 0, items=translated_items)
+    async def translate_batch(
+        lang: str,
+        start: int,
+        source_items: list[dict],
+    ) -> tuple[str, int, list[dict[str, str]] | None]:
+        fields = [
+            {
+                field: str(item.get(field) or "").strip()
+                for field in payload.fields
+                if str(item.get(field) or "").strip()
+            }
+            for item in source_items
+        ]
+        async with semaphore:
+            try:
+                translations = await engine._gemini_translate_batch_async(fields, lang)
+            except GeminiAPIError as exc:
+                error = {
+                    "item_index": start,
+                    "item_count": len(source_items),
+                    "language": lang,
+                    "status_code": exc.status_code,
+                    "message": exc.message,
+                    "model": exc.model,
+                    "attempts": exc.attempts,
+                }
+                errors.append(error)
+                logger.error("News batch translation failed: %s", error)
+                return lang, start, None
+        return lang, start, translations
+
+    results = await asyncio.gather(*(
+        translate_batch(lang, start, payload.items[start:start + batch_size])
+        for lang in payload.target_langs
+        for start in range(0, len(payload.items), batch_size)
+    ))
+    translated_count = 0
+    for lang, start, translations in results:
+        if translations is None:
+            continue
+        for offset, translation in enumerate(translations):
+            item = translated_items[start + offset]
+            for field, value in translation.items():
+                if value:
+                    item[f"{field}_{lang}"] = value
+                    translated_count += 1
+    return TranslateResponse(
+        success=translated_count > 0,
+        items=translated_items,
+        errors=errors,
+    )

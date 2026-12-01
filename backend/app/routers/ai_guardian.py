@@ -6,7 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
-from ..services.gemini import generate_content_async
+from ..services.gemini import GeminiAPIError, generate_content_async
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai_guardian", tags=["ai_guardian"])
@@ -105,7 +105,7 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
     if not query:
         return JSONResponse(status_code=400, content={"success": False, "reply": "No query provided"})
 
-    if not settings.gemini_api_key:
+    if not str(settings.gemini_api_key or "").strip():
         return JSONResponse(
             status_code=503,
             content={"success": False, "reply": "Gemini API key not configured"},
@@ -119,9 +119,26 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
 
         return JSONResponse(content={"success": True, "reply": reply})
 
-    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError) as e:
-        logger.warning("AI Guardian Gemini request failed: %s", e)
+    except GeminiAPIError as exc:
+        logger.error(
+            "AI Guardian Gemini request failed status=%s model=%s message=%s attempts=%s",
+            exc.status_code,
+            exc.model,
+            exc.message,
+            exc.attempts,
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "success": False,
+                "detail": exc.message,
+                "model": exc.model,
+                "attempts": exc.attempts,
+            },
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        logger.exception("AI Guardian Gemini request failed: %s", exc)
         return JSONResponse(
             status_code=502,
-            content={"success": False, "detail": "Live Gemini analysis is unavailable"},
+            content={"success": False, "detail": str(exc)},
         )

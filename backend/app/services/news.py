@@ -511,7 +511,8 @@ class NewsEngine:
 
     async def _gemini_translate_async(self, text: str, target_lang: str) -> str:
         """Translate text using Gemini Flash API (async). English → target language."""
-        if not self.settings.gemini_api_key or target_lang in ("en", "en-US"):
+        api_key = str(self.settings.gemini_api_key or "").strip()
+        if not api_key or target_lang in ("en", "en-US"):
             return text
         lang_names = {
             "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
@@ -530,18 +531,98 @@ class NewsEngine:
         validate = None
         if target_lang == "bn":
             validate = lambda translated: (
-                sum(1 for char in translated if "\u0980" <= char <= "\u09FF")
-                >= len(translated) * 0.3
+                sum(1 for char in translated if "\u0980" <= char <= "\u09FF") >= 3
+                and sum(1 for char in translated if "\u0980" <= char <= "\u09FF")
+                / max(sum(1 for char in translated if char.isalpha()), 1)
+                >= 0.2
             )
         try:
             return await generate_content_async(
-                self.settings.gemini_api_key,
+                api_key,
                 prompt,
                 validate=validate,
             )
         except RuntimeError as exc:
-            logger.warning("Gemini translation unavailable for %s: %s", target_lang, exc)
-            return text
+            logger.error("Gemini translation failed for %s: %s", target_lang, exc)
+            raise
+
+    async def _gemini_translate_batch_async(
+        self,
+        items: list[dict[str, str]],
+        target_lang: str,
+    ) -> list[dict[str, str]]:
+        api_key = str(self.settings.gemini_api_key or "").strip()
+        if not api_key or target_lang in ("en", "en-US"):
+            return [dict(item) for item in items]
+        lang_names = {
+            "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
+            "hi": "Hindi (शुद्ध हिंदी)",
+            "gu": "Gujarati (શુદ્ધ ગુજરાતી)",
+            "mr": "Marathi (शुद्ध मराठी)",
+            "ta": "Tamil (தென்தமிழ்)",
+        }
+        lang_name = lang_names.get(target_lang, target_lang)
+        records = [
+            {"id": index, **{field: text for field, text in item.items() if text.strip()}}
+            for index, item in enumerate(items)
+        ]
+
+        def parse_translations(text: str) -> list[dict[str, str]] | None:
+            cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip(), flags=re.I)
+            try:
+                payload = json.loads(cleaned)
+            except json.JSONDecodeError:
+                return None
+            translated_records = payload.get("items") if isinstance(payload, dict) else payload
+            if not isinstance(translated_records, list) or len(translated_records) != len(records):
+                return None
+            translations = {}
+            for record in translated_records:
+                if not isinstance(record, dict) or not isinstance(record.get("id"), int):
+                    return None
+                translations[record["id"]] = record
+            if set(translations) != set(range(len(records))):
+                return None
+            result = []
+            for source in records:
+                translated = translations[source["id"]]
+                fields = {}
+                for field in source:
+                    if field == "id":
+                        continue
+                    value = translated.get(field)
+                    if not isinstance(value, str) or not value.strip():
+                        return None
+                    value = value.strip()
+                    if target_lang == "bn":
+                        bengali_chars = sum(1 for char in value if "\u0980" <= char <= "\u09FF")
+                        alphabetic_chars = sum(1 for char in value if char.isalpha())
+                        if bengali_chars < 3 or bengali_chars / max(alphabetic_chars, 1) < 0.2:
+                            return None
+                    fields[field] = value
+                result.append(fields)
+            return result
+
+        prompt = (
+            f"Translate every provided financial-news field into fluent, natural {lang_name}. "
+            "Preserve IDs, numbers, and proper nouns. Do not leave English prose untranslated. "
+            "Return only a JSON object with an `items` array; each row must contain its original "
+            "`id` and translated versions of exactly the supplied text fields. Do not add commentary.\n\n"
+            f"Input JSON:\n{json.dumps({'items': records}, ensure_ascii=False)}"
+        )
+        try:
+            response = await generate_content_async(
+                api_key,
+                prompt,
+                validate=lambda text: parse_translations(text) is not None,
+            )
+        except RuntimeError as exc:
+            logger.error("Gemini batch translation failed for %s: %s", target_lang, exc)
+            raise
+        translations = parse_translations(response)
+        if translations is None:
+            raise RuntimeError("Gemini returned an invalid batch translation response")
+        return translations
 
     async def poll_due(self) -> dict[str, Any]:
         async with self._lock:

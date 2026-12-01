@@ -647,17 +647,80 @@ def test_master_password_paper_auto_trade_toggles_work_without_broker_or_databas
             json={"india_enabled": True},
             headers=headers,
         )
+        enabled_status = client.get("/automation/status", headers=headers)
+        crypto_off = client.put(
+            "/automation/status",
+            json={"crypto_enabled": False},
+            headers=headers,
+        )
+        india_off = client.put(
+            "/automation/status",
+            json={"india_enabled": False},
+            headers=headers,
+        )
         status = client.get("/automation/status", headers=headers)
         reloaded_status = client.get("/automation/status", headers=headers)
 
     assert login.status_code == 200
-    assert crypto.status_code == india.status_code == status.status_code == reloaded_status.status_code == 200
+    assert all(
+        response.status_code == 200
+        for response in (
+            crypto, india, enabled_status, crypto_off, india_off, status, reloaded_status
+        )
+    )
     assert crypto.json()["persistence"] == "memory"
-    assert status.json()["status"]["crypto_enabled"] is True
-    assert status.json()["automation"]["cryptoEnabled"] is True
-    assert status.json()["status"]["india_enabled"] is True
-    assert reloaded_status.json()["status"]["indiaEnabled"] is True
+    assert enabled_status.json()["status"]["crypto_enabled"] is True
+    assert enabled_status.json()["status"]["india_enabled"] is True
+    assert crypto_off.json()["automation"]["crypto_enabled"] is False
+    assert india_off.json()["automation"]["india_enabled"] is False
+    assert status.json()["status"]["crypto_enabled"] is False
+    assert status.json()["status"]["india_enabled"] is False
+    assert reloaded_status.json()["status"]["crypto_enabled"] is False
+    assert reloaded_status.json()["status"]["india_enabled"] is False
     assert status.json()["status"]["liveTradingEnabled"] is False
+
+
+def test_persisted_false_auto_trade_setting_overrides_stale_redis_cache():
+    from backend.app.routers.automation import _load_persisted_settings
+
+    class Database:
+        enabled = True
+
+        async def get_user_preferences(self, subject):
+            return SimpleNamespace(
+                preferences={"automation": {"india_enabled": False, "crypto_enabled": False}}
+            )
+
+    class Redis:
+        enabled = True
+
+        async def get_json(self, key):
+            return {"india_enabled": True, "crypto_enabled": True}
+
+    async def run():
+        hub = OpportunityHub()
+        await hub.set_settings("stale-cache-user", {
+            "india_enabled": True,
+            "crypto_enabled": True,
+        })
+        request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    database=Database(),
+                    redis=Redis(),
+                    opportunity_hub=hub,
+                    automation_settings_memory_fallback=set(),
+                )
+            )
+        )
+        settings = await _load_persisted_settings(request, "stale-cache-user")
+        return settings, await hub.get_settings("stale-cache-user")
+
+    settings, hub_settings = asyncio.run(run())
+    assert settings["india_enabled"] is False
+    assert settings["crypto_enabled"] is False
+    assert hub_settings["india_enabled"] is False
+    assert hub_settings["crypto_enabled"] is False
 
 
 async def _async_value(value):
