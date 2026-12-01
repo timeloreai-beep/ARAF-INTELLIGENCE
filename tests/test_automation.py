@@ -596,5 +596,69 @@ def test_auto_trade_market_toggles_persist_when_server_risk_guard_is_clear(monke
     asyncio.run(run())
 
 
+def test_master_password_paper_auto_trade_toggles_work_without_broker_or_database(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.app import security
+    from backend.app.config import Settings
+    from backend.app.routers import auth, automation
+    from backend.app.services.risk import RiskGuardian
+
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+        live_trading_enabled=False,
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+    class MemoryDatabase:
+        enabled = False
+
+    class DisabledRedis:
+        enabled = False
+
+    app = FastAPI()
+    app.include_router(auth.router)
+    app.include_router(automation.router)
+    app.state.database = MemoryDatabase()
+    app.state.redis = DisabledRedis()
+    app.state.risk_guardian = RiskGuardian()
+    app.state.opportunity_hub = OpportunityHub()
+    app.state.paper_lifecycle_ready = False
+
+    with TestClient(app) as client:
+        login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        crypto = client.put(
+            "/automation/status",
+            json={"crypto_enabled": True},
+            headers=headers,
+        )
+        india = client.put(
+            "/automation/status",
+            json={"india_enabled": True},
+            headers=headers,
+        )
+        status = client.get("/automation/status", headers=headers)
+        reloaded_status = client.get("/automation/status", headers=headers)
+
+    assert login.status_code == 200
+    assert crypto.status_code == india.status_code == status.status_code == reloaded_status.status_code == 200
+    assert crypto.json()["persistence"] == "memory"
+    assert status.json()["status"]["crypto_enabled"] is True
+    assert status.json()["automation"]["cryptoEnabled"] is True
+    assert status.json()["status"]["india_enabled"] is True
+    assert reloaded_status.json()["status"]["indiaEnabled"] is True
+    assert status.json()["status"]["liveTradingEnabled"] is False
+
+
 async def _async_value(value):
     return value

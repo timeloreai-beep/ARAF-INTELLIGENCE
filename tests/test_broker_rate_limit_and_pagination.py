@@ -58,6 +58,70 @@ def test_coindcx_positions_rejects_repeated_full_page(monkeypatch):
         asyncio.run(adapter.get_positions())
 
 
+def test_coindcx_balance_reads_spot_inr_and_futures_wallets(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        coindcx_api_key="test-key",
+        coindcx_api_secret="test-secret",
+    )
+    monkeypatch.setattr(coindcx, "get_settings", lambda: settings)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/users/balances"):
+            return httpx.Response(200, json=[
+                {"currency": "USDT", "available_balance": "3", "locked_balance": "1"},
+                {"currency": "INR", "available_balance": "500", "locked_balance": "25"},
+            ])
+        return httpx.Response(200, json=[
+            {"currency": "USDT", "available_balance": "2", "locked_balance": "0.5"},
+        ])
+
+    adapter = CoinDCXAdapter(transport=httpx.MockTransport(respond))
+    adapter._connection_state = ConnectionState.CONNECTED
+    adapter.rate_limit_backoff.wait_before_request = AsyncMock()
+    adapter.rate_limit_backoff.handle_response = AsyncMock()
+
+    balance = asyncio.run(adapter.get_balance())
+
+    assert paths == [
+        "/exchange/v1/users/balances",
+        "/exchange/v1/derivatives/futures/wallets",
+    ]
+    assert balance == {
+        "spot_wallet_usdt": 4,
+        "futures_wallet_usdt": 2.5,
+        "inr_deposit": 525,
+        "linked": True,
+        "status": "LIVE",
+    }
+
+
+def test_coindcx_balance_preserves_api_error_and_redacts_key(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        coindcx_api_key="test-key",
+        coindcx_api_secret="test-secret",
+    )
+    monkeypatch.setattr(coindcx, "get_settings", lambda: settings)
+    adapter = CoinDCXAdapter(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                401,
+                json={"message": "API key test-key was rejected"},
+                request=request,
+            )
+        )
+    )
+    adapter._connection_state = ConnectionState.CONNECTED
+    adapter.rate_limit_backoff.wait_before_request = AsyncMock()
+    adapter.rate_limit_backoff.handle_response = AsyncMock()
+
+    with pytest.raises(RuntimeError, match=r"API key \[redacted\] was rejected"):
+        asyncio.run(adapter.get_balance())
+
+
 def test_rate_limit_response_applies_retry_after_and_raises_without_retry():
     backoff = BrokerRateLimitBackoff("CoinDCX")
     backoff.wait_before_request = AsyncMock()

@@ -76,6 +76,13 @@ class AutoTradeExecutionLogEntry(BaseModel):
     is_auto_trade: bool = False
 
 
+AUTOMATION_SETTINGS_TTL_SECONDS = 30 * 24 * 60 * 60
+
+
+def _settings_cache_key(subject: str) -> str:
+    return f"automation:settings:{subject}"
+
+
 def _hub(request: Request) -> OpportunityHub:
     hub = getattr(request.app.state, "opportunity_hub", None)
     if hub is None:
@@ -116,21 +123,34 @@ async def _usd_inr_rate() -> float:
 
 async def _load_persisted_settings(request: Request, subject: str) -> dict:
     database = request.app.state.database
-    if not database.enabled:
-        return await _hub(request).get_settings(subject)
+    settings = await _hub(request).get_settings(subject)
+    redis = getattr(request.app.state, "redis", None)
+    has_redis_fallback = False
+    if redis and redis.enabled:
+        try:
+            cached = await redis.get_json(_settings_cache_key(subject))
+            if isinstance(cached, dict):
+                settings.update(cached)
+                has_redis_fallback = True
+        except (RedisError, ValueError):
+            logger.exception("Could not load cached automation settings")
+    fallback_subjects = getattr(request.app.state, "automation_settings_memory_fallback", set())
+    if not database.enabled or has_redis_fallback or subject in fallback_subjects:
+        return settings
     try:
         record = await database.get_user_preferences(subject)
     except (RuntimeError, SQLAlchemyError) as exc:
-        logger.exception("Could not load persisted automation settings")
-        raise HTTPException(status_code=503, detail="Automation settings are unavailable") from exc
+        logger.warning("Could not load database automation settings: %s", type(exc).__name__)
+        record = None
     stored = (record.preferences or {}).get("automation", {}) if record else {}
-    settings = await _hub(request).get_settings(subject)
-    settings.update(stored)
+    if isinstance(stored, dict):
+        settings.update(stored)
     await _hub(request).set_settings(subject, settings)
     return settings
 
 
 @router.get("/settings")
+@router.get("/status")
 async def get_automation_settings(
     request: Request,
     subject: str = Depends(current_subject),
@@ -143,24 +163,32 @@ async def get_automation_settings(
             control = await database.get_admin_control()
             budget = await database.get_auto_trade_budget(subject, trading_day_ist())
         except (RuntimeError, SQLAlchemyError) as exc:
-            raise HTTPException(status_code=503, detail="Global automation controls are unavailable") from exc
+            logger.warning("Could not load global automation controls: %s", type(exc).__name__)
+            budget = None
     else:
         budget = None
+    automation = {
+        **settings,
+        "crypto_enabled": bool(settings.get("crypto_enabled")),
+        "india_enabled": bool(settings.get("india_enabled")),
+        "cryptoEnabled": bool(settings.get("crypto_enabled")),
+        "indiaEnabled": bool(settings.get("india_enabled")),
+        "usedBudgetInr": float(budget.used_inr) if budget else 0,
+        "reservedBudgetInr": float(budget.reserved_inr) if budget else 0,
+        "globalEnabled": bool(control and control.auto_trade_enabled),
+        "globalKillSwitch": bool(control and control.global_kill_switch),
+        "paperLifecycleReady": bool(getattr(request.app.state, "paper_lifecycle_ready", False)),
+        "liveTradingEnabled": False,
+    }
     return {
         "success": True,
-        "automation": {
-            **settings,
-            "usedBudgetInr": float(budget.used_inr) if budget else 0,
-            "reservedBudgetInr": float(budget.reserved_inr) if budget else 0,
-            "globalEnabled": bool(control and control.auto_trade_enabled),
-            "globalKillSwitch": bool(control and control.global_kill_switch),
-            "paperLifecycleReady": bool(getattr(request.app.state, "paper_lifecycle_ready", False)),
-            "liveTradingEnabled": False,
-        },
+        "automation": automation,
+        "status": automation,
     }
 
 
 @router.put("/settings")
+@router.put("/status")
 async def update_automation_settings(
     payload: AutomationSettingsPayload,
     request: Request,
@@ -182,8 +210,6 @@ async def update_automation_settings(
     settings.update(updates)
 
     database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Persistent automation settings are unavailable")
     # Validate risk/kill-switch only when enabling a specific market
     if enabling_crypto or enabling_india:
         try:
@@ -192,12 +218,20 @@ async def update_automation_settings(
                 subject,
                 request.app.state.risk_guardian,
             )
-            control = await database.get_admin_control()
         except (RuntimeError, SQLAlchemyError) as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Risk and kill-switch state is unavailable",
             ) from exc
+        control = None
+        if database.enabled:
+            try:
+                control = await database.get_admin_control()
+            except (RuntimeError, SQLAlchemyError) as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Risk and kill-switch state is unavailable",
+                ) from exc
         if risk_state.is_hard_locked:
             raise HTTPException(
                 status_code=403,
@@ -208,18 +242,52 @@ async def update_automation_settings(
                 status_code=403,
                 detail={"code": "GLOBAL_KILL_SWITCH_ACTIVE"},
             )
-    try:
-        record = await database.get_user_preferences(subject)
-        preferences = dict(record.preferences or {}) if record else {}
-        preferences["automation"] = settings
-        result = await database.upsert_user_preferences(subject, preferences)
-    except (RuntimeError, SQLAlchemyError) as exc:
-        logger.exception("Could not persist automation settings")
-        raise HTTPException(status_code=503, detail="Automation settings could not be persisted") from exc
-    if not (result.primary_applied or result.backup_applied):
-        raise HTTPException(status_code=503, detail="Automation settings could not be persisted")
     await _hub(request).set_settings(subject, settings)
-    return {"success": True, "automation": settings}
+    persistence = "memory"
+    fallback_subjects = getattr(request.app.state, "automation_settings_memory_fallback", set())
+    if database.enabled:
+        try:
+            record = await database.get_user_preferences(subject)
+            preferences = dict(record.preferences or {}) if record else {}
+            preferences["automation"] = settings
+            result = await database.upsert_user_preferences(subject, preferences)
+            if result.primary_applied or result.backup_applied:
+                persistence = "database"
+                fallback_subjects.discard(subject)
+        except (RuntimeError, SQLAlchemyError) as exc:
+            logger.warning("Could not persist automation settings in database: %s", type(exc).__name__)
+    redis = getattr(request.app.state, "redis", None)
+    if persistence != "database" and redis and redis.enabled:
+        try:
+            await redis.set_json(
+                _settings_cache_key(subject),
+                settings,
+                ttl_seconds=AUTOMATION_SETTINGS_TTL_SECONDS,
+            )
+            persistence = "redis"
+            fallback_subjects.discard(subject)
+        except (RedisError, ValueError):
+            logger.exception("Could not persist automation settings in Redis")
+    if persistence == "database" and redis and redis.enabled:
+        try:
+            await redis.delete(_settings_cache_key(subject))
+        except RedisError:
+            logger.exception("Could not clear stale cached automation settings")
+    if persistence == "memory":
+        fallback_subjects.add(subject)
+    request.app.state.automation_settings_memory_fallback = fallback_subjects
+    response_settings = {
+        **settings,
+        "cryptoEnabled": bool(settings.get("crypto_enabled")),
+        "indiaEnabled": bool(settings.get("india_enabled")),
+        "liveTradingEnabled": False,
+    }
+    return {
+        "success": True,
+        "automation": response_settings,
+        "status": response_settings,
+        "persistence": persistence,
+    }
 
 
 @router.get("/opportunities")

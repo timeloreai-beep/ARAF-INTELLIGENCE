@@ -42,6 +42,7 @@ from .routers import (
 )
 from .dependencies import risk_guardian
 from .services.news import NewsEngine
+from .services.catalogue import instrument_catalogue
 from .services.telegram_payments import telegram_callback_worker
 from .services.telegram_bot import get_telegram_bot_service, _telegram_bot_service
 from .services.automation import OpportunityHub
@@ -407,15 +408,24 @@ async def _scan_master_market(app: FastAPI, market: str) -> None:
     timestamp = datetime.now(timezone.utc).isoformat()
     try:
         if market == "CRYPTO":
-            universe = await asyncio.wait_for(scanner.scan_crypto(20), timeout=20)
+            try:
+                universe = await asyncio.wait_for(scanner.scan_crypto(20), timeout=20)
+            except (RuntimeError, asyncio.TimeoutError) as exc:
+                logger.warning(
+                    "Crypto universe discovery unavailable; using BTCUSDT candle fallback: %s",
+                    type(exc).__name__,
+                )
+                universe = []
             candidates = [item for item in universe if item.get("eligible", True)]
-            if not candidates:
-                raise RuntimeError("Crypto scanner returned no eligible markets")
             candidate = next(
                 (item for item in candidates if item.get("symbol") == "BTCUSDT"),
-                candidates[0],
+                candidates[0] if candidates else None,
             )
-            symbol = str(candidate["symbol"])
+            symbol = str(candidate["symbol"]) if candidate else "BTCUSDT"
+            if candidate is None:
+                logger.warning(
+                    "Crypto universe returned no eligible markets; checking BTCUSDT candles"
+                )
             candles = await asyncio.wait_for(
                 scanner.get_crypto_closed_candles(symbol, interval="5m", limit=120),
                 timeout=20,
@@ -508,6 +518,7 @@ async def _run_master_scan_cycle(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    catalogue_task = instrument_catalogue.start_background_refresh()
     app.state.redis = RedisCache()
     app.state.database = DatabaseHub()
     app.state.mongo = MongoHub()
@@ -618,6 +629,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         for task in (
+            catalogue_task,
             shoonya_login_task,
             coindcx_watchdog_task,
             automation_task,

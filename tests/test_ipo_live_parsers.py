@@ -1,7 +1,11 @@
+import asyncio
 from types import SimpleNamespace
+from email.utils import format_datetime
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import httpx
 
 from backend.app.routers import ipo
 from backend.app.routers.ipo import (
@@ -135,3 +139,44 @@ def test_ipo_news_route_translates_title_and_full_summary(monkeypatch):
         "বাংলা: Investors can apply for shares through Friday."
     )
     assert result["items"][0]["description_bn"] == result["items"][0]["summary_bn"]
+
+
+def test_ipo_news_enriches_short_rss_summary_from_publisher_metadata(monkeypatch):
+    published = format_datetime(datetime.now(timezone.utc), usegmt=True)
+    rss = (
+        "<rss><channel><item><title>Example IPO opens today</title>"
+        "<link>https://www.moneycontrol.com/news/ipo/example</link>"
+        "<description>Investors can apply for shares through Friday.</description>"
+        f"<pubDate>{published}</pubDate></item></channel></rss>"
+    ).encode()
+
+    async def handler(request):
+        if request.url.path == "/rss":
+            return httpx.Response(200, content=rss, request=request)
+        return httpx.Response(
+            200,
+            text=(
+                '<html><head><meta name="description" content="The issuer disclosed '
+                'the price band and investor application details."></head></html>'
+            ),
+            request=request,
+        )
+
+    async def run():
+        service = IPODataService(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(
+            ipo,
+            "NEWS_SOURCES",
+            [("Moneycontrol", "https://www.moneycontrol.com/rss", True)],
+        )
+        try:
+            return await service.fetch_ipo_news()
+        finally:
+            await service.close()
+
+    items = asyncio.run(run())
+    assert len(items) == 1
+    summary = items[0]["summary"]
+    assert "Investors can apply for shares through Friday." in summary
+    assert "The issuer disclosed the price band" in summary
+    assert summary.count(".") >= 2

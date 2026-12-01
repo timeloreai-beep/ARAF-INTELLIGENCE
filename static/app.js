@@ -2045,11 +2045,6 @@ async function searchAndLoadInAppChart() {
     if (!raw) return;
     const upper = raw.toUpperCase();
 
-    if (upper.endsWith("USDT") || ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "PAXG"].includes(upper)) {
-        const pair = upper.endsWith("USDT") ? upper : `${upper}USDT`;
-        initTradingViewChart(`COINDCX:${pair}`, "");
-        return;
-    }
     const res = await secureApiCall("search_stock", {
         method: "GET",
         query: `q=${encodeURIComponent(raw)}`
@@ -2057,9 +2052,27 @@ async function searchAndLoadInAppChart() {
     const data = res.ok ? res.data : null;
     if (data?.success && Array.isArray(data.items) && data.items.length > 0) {
         const hit = data.items[0];
-        initTradingViewChart(`${hit.exchange}:${hit.orderKey}`, hit.yahooSymbol);
+        const chartSymbol = hit.category === "crypto"
+            ? `COINDCX:${hit.orderKey}`
+            : `${hit.exchange}:${hit.orderKey}`;
+        const chartHit = { ...hit, symbol: chartSymbol };
+        GLOBAL_SEARCH_STATE.items = [
+            ...GLOBAL_SEARCH_STATE.items.filter(item => item.orderKey !== hit.orderKey),
+            chartHit
+        ];
+        try {
+            await selectAssetForAnalysis(chartSymbol, hit.orderKey);
+        } catch (error) {
+            console.warn("[Chart Search] Detailed asset analysis unavailable:", error.message);
+            initTradingViewChart(chartSymbol, hit.yahooSymbol || "");
+        }
+        switchTab("Chart");
     } else {
-        initTradingViewChart(`NSE:${upper}`, `${upper}.NS`);
+        const chartSymbol = upper.endsWith("USDT") || ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "PAXG"].includes(upper)
+            ? `COINDCX:${upper.endsWith("USDT") ? upper : `${upper}USDT`}`
+            : `NSE:${upper}`;
+        initTradingViewChart(chartSymbol, chartSymbol.startsWith("NSE:") ? `${upper}.NS` : "");
+        switchTab("Chart");
     }
 }
 
@@ -5653,7 +5666,7 @@ async function autoConnectShoonyaBroker() {
             ]);
             alert(`✅ Shoonya Connected Successfully! Live Feed Active for ${res.data.uname}`);
         } else {
-            alert(`Shoonya login failed: ${res.data?.detail || res.data?.error || "Check saved credentials or server environment configuration."}`);
+            alert(`Shoonya login failed: ${res.data?.detail || res.data?.error || `HTTP ${res.status || "request failed"}`}`);
         }
     } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = `<i class="fa-solid fa-bolt mr-1"></i> Auto-Generate Token &amp; Connect Shoonya`; }
@@ -5805,14 +5818,13 @@ async function saveCoinDcxVaultToRamAndCloud() {
     const secEl = document.getElementById("settingCoinDcxSecret");
     const coindcxKey = keyEl?.value.trim() || "";
     const coindcxSecret = secEl?.value.trim() || "";
-    if (!coindcxKey || !coindcxSecret) { alert("Enter both CoinDCX API Key & Secret."); return; }
-
     const res = await secureApiCall("save_broker_vault", {
         method: "POST",
         jsonBody: { broker: "COINDCX", payload: { coindcxKey, coindcxSecret } }
     });
-    if (res.ok && res.data?.success) {
+    if (res.ok && res.data?.success && res.data?.verified === true) {
         SESSION_VAULT.coindcxLinked = true;
+        SESSION_VAULT.coindcxLive = true;
         if (keyEl) keyEl.value = "";
         if (secEl) secEl.value = "";
         updateVaultStatusBadges();
@@ -5822,9 +5834,10 @@ async function saveCoinDcxVaultToRamAndCloud() {
             syncBrokerHoldingsAndOrders(),
             syncCoinDcxOrBinanceFeed()
         ]);
-        alert("CoinDCX credentials encrypted & saved in Server Vault!");
+        updateVaultStatusBadges();
+        alert("CoinDCX credentials verified, encrypted & saved in Server Vault!");
     } else {
-        alert(`Vault Error: ${res.data?.detail || res.data?.error || "Failed to save"}`);
+        alert(`CoinDCX vault error: ${res.data?.detail || res.data?.error || `HTTP ${res.status || "request failed"}`}`);
     }
 }
 
@@ -6420,43 +6433,40 @@ async function setNewsDigestLanguage(langCode) {
     });
 
     const tl = shortMap[langCode] || "en";
+    renderFilteredNews();
     if (tl !== "en" && allFetchedNewsItems.length > 0) {
+        const res = await secureApiCall("translate_text", {
+            method: "POST",
+            timeoutMs: 60000,
+            jsonBody: {
+                items: allFetchedNewsItems.slice(0, 15).map(item => ({
+                    title: item.title,
+                    summary: item.summary,
+                    description: item.description
+                })),
+                target_langs: [tl],
+                fields: ["title", "summary", "description"]
+            }
+        });
+        if (res.ok && res.data?.success === true && Array.isArray(res.data?.items)) {
+            res.data.items.forEach((item, idx) => {
+                const sourceItem = allFetchedNewsItems[idx];
+                if (!sourceItem) return;
+                ["title", "summary", "description"].forEach(field => {
+                    const translated = item[`${field}_${tl}`];
+                    if (typeof translated === "string" && translated.trim()) {
+                        sourceItem[`${field}_${tl}`] = translated.trim();
+                    }
+                });
+            });
+        } else {
+            console.warn("News translation is unavailable; original headlines and summaries remain visible.");
+        }
+    } else {
         allFetchedNewsItems.forEach(item => {
             delete item.translatedTitle;
             delete item.translatedSummary;
             delete item.translatedDescription;
-        });
-        const res = await secureApiCall("translate_text", {
-            method: "POST",
-            jsonBody: {
-                items: allFetchedNewsItems.slice(0, 15).map(item => ({ title: item.title })),
-                target_langs: [tl],
-                fields: ["title"]
-            }
-        });
-        if (res.ok && Array.isArray(res.data?.items)) {
-            res.data.items.forEach((item, idx) => {
-                const sourceItem = allFetchedNewsItems[idx];
-                if (!sourceItem) return;
-                const translatedTitle = item[`title_${tl}`];
-                const translatedSummary = item[`summary_${tl}`];
-                const translatedDescription = item[`description_${tl}`];
-                if (typeof translatedTitle === "string" && translatedTitle.trim()) {
-                    sourceItem.translatedTitle = translatedTitle;
-                }
-                if (typeof translatedSummary === "string" && translatedSummary.trim()) {
-                    sourceItem.translatedSummary = translatedSummary;
-                }
-                if (typeof translatedDescription === "string" && translatedDescription.trim()) {
-                    sourceItem.translatedDescription = translatedDescription;
-                }
-            });
-        }
-    } else {
-        allFetchedNewsItems.forEach(i => {
-            delete i.translatedTitle;
-            delete i.translatedSummary;
-            delete i.translatedDescription;
         });
     }
     renderFilteredNews();
@@ -6493,14 +6503,23 @@ function renderFilteredNews() {
     const badgeEl = document.getElementById("newsFilterCountBadge");
     if (!listEl) return;
 
+    const shortMap = { "en-US": "en", "bn-IN": "bn", "hi-IN": "hi", "gu-IN": "gu", "mr-IN": "mr", "ta-IN": "ta" };
     const asset = currentSelectedAsset || MASTER_ASSETS[0];
     let filtered = allFetchedNewsItems.filter(n => {
         const parsedTime = n.pubDate ? Date.parse(n.pubDate) : NaN;
         if (Number.isFinite(parsedTime) && parsedTime < Date.now() - 72 * 60 * 60 * 1000) return false;
-        if (activeNewsTab === "geopolitical") return isGeopoliticalOrMacro(n.title);
-        return isNewsRelatedToAsset(n.title, asset);
+        const searchableText = `${n.title || ""} ${n.summary || ""} ${n.description || ""} ${n.eventCategory || ""}`;
+        if (activeNewsTab === "geopolitical") return isGeopoliticalOrMacro(searchableText);
+        return isNewsRelatedToAsset(searchableText, asset);
     });
-    if (activeNewsTab !== "geopolitical" && filtered.length === 0) {
+    if (activeNewsTab === "geopolitical" && filtered.length === 0) {
+        filtered = allFetchedNewsItems
+            .filter(item => item.eventCategory === "MACRO" || isGeopoliticalOrMacro(
+                `${item.title || ""} ${item.summary || ""} ${item.description || ""}`
+            ))
+            .slice(0, 12);
+        if (!filtered.length) filtered = allFetchedNewsItems.slice(0, 12);
+    } else if (activeNewsTab !== "geopolitical" && filtered.length === 0) {
         const indiaCatalystTerms = [
             "india", "indian", "nifty", "sensex", "banknifty", "bank nifty",
             "nse", "bse", "rbi", "rupee", "fii", "dii", "indian market"
@@ -6520,9 +6539,19 @@ function renderFilteredNews() {
             })
             .slice(0, 12);
         if (!filtered.length) {
-            if (badgeEl) badgeEl.textContent = "No stock-specific news available";
-            listEl.innerHTML = `<div class="groww-card p-4 text-center text-slate-500 font-mono text-[10px]">No verified recent news matches ${sanitizeCleanText(asset.name || asset.orderKey)}.</div>`;
-            return;
+            filtered = allFetchedNewsItems
+                .filter(item => {
+                    const published = Date.parse(item.pubDate || "");
+                    return !Number.isFinite(published) || published >= Date.now() - 72 * 60 * 60 * 1000;
+                })
+                .filter(item => /india|indian|nifty|sensex|moneycontrol|economic times|livemint/i.test(
+                    `${item.title || ""} ${item.summary || ""} ${item.description || ""} ${item.source || ""} ${item.verifiedSource || ""}`
+                ))
+                .sort((a, b) => (Date.parse(b.pubDate || "") || 0) - (Date.parse(a.pubDate || "") || 0))
+                .slice(0, 12);
+            if (!filtered.length) {
+                filtered = allFetchedNewsItems.slice(0, 12);
+            }
         }
     }
 
@@ -6563,20 +6592,35 @@ function renderFilteredNews() {
 
         const titleP = document.createElement("p");
         titleP.className = "text-[11px] font-bold text-slate-900 leading-snug";
-        const summary = n.translatedSummary || n.summary || n.translatedTitle || n.title;
+        const language = shortMap[SESSION_VAULT.newsLang] || "en";
+        const title = n[`title_${language}`]
+            || n.translatedTitle
+            || n.title
+            || "Market update";
+        const summary = n[`summary_${language}`]
+            || n.translatedSummary
+            || n.summary
+            || n[`description_${language}`]
+            || n.translatedDescription
+            || n.description
+            || "";
         if (n.eventCategory && n.eventCategory !== "MARKET") {
             const impactTag = document.createElement("span");
             impactTag.className = "inline-block text-[8px] rounded bg-slate-100 text-slate-500 px-1 py-0.5 mr-1";
             impactTag.textContent = `📊 ${n.eventCategory}`;
             titleP.appendChild(impactTag);
         }
-        titleP.appendChild(document.createTextNode(summary));
+        titleP.appendChild(document.createTextNode(title));
+
+        const summaryP = document.createElement("p");
+        summaryP.className = "text-[10px] text-slate-600 leading-relaxed";
+        summaryP.textContent = summary;
 
         const hint = document.createElement("span");
         hint.className = "inline-block text-[9px] text-[#059669] font-mono font-bold";
         hint.textContent = "📖 Read Full Story In-App →";
 
-        card.append(top, titleP, hint);
+        card.append(top, titleP, summaryP, hint);
         listEl.appendChild(card);
     });
 }
@@ -6592,13 +6636,13 @@ async function openNewsReaderModal(newsItem) {
     const tl = shortMap[SESSION_VAULT.newsLang] || "en";
 
     if (srcEl) srcEl.textContent = newsItem.verifiedSource || "MARKET WIRE";
-    if (titleEl) titleEl.textContent = newsItem.translatedTitle || newsItem.title;
+    if (titleEl) titleEl.textContent = newsItem[`title_${tl}`] || newsItem.translatedTitle || newsItem.title;
     bodyEl.innerHTML = `<div class="py-6 text-center text-slate-500 font-mono text-xs"><i class="fa-solid fa-spinner animate-spin text-[#00d09c] mr-2"></i> Loading & Translating Full Story...</div>`;
     modal.classList.remove("hidden");
 
     const res = await secureApiCall("news_article", {
         method: "GET",
-        query: `url=${encodeURIComponent(newsItem.link || "")}&tl=${encodeURIComponent(tl)}&title=${encodeURIComponent(newsItem.title || "")}`
+        query: `url=${encodeURIComponent(newsItem.link || newsItem.url || "")}&tl=${encodeURIComponent(tl)}&title=${encodeURIComponent(newsItem.title || "")}`
     });
 
     if (res.ok && res.data) {
@@ -6615,9 +6659,11 @@ async function openNewsReaderModal(newsItem) {
             bodyEl.appendChild(p);
         });
     } else {
-        activeNewsModalTitle = newsItem.translatedTitle || newsItem.title;
-        activeNewsModalFullText = newsItem.translatedSummary
+        activeNewsModalTitle = newsItem[`title_${tl}`] || newsItem.translatedTitle || newsItem.title;
+        activeNewsModalFullText = newsItem[`summary_${tl}`]
+            || newsItem.translatedSummary
             || newsItem.summary
+            || newsItem[`description_${tl}`]
             || newsItem.translatedDescription
             || newsItem.description
             || activeNewsModalTitle;
@@ -6652,6 +6698,7 @@ window.AUTO_TRADE_STATE = {
     auditTrail: []
 };
 let activeIpoNewsLang = "bn";
+let ipoNewsRequestSequence = 0;
 let autoTradeExecutionLog = [];
 
 function switchIpoAutoSubTab(sub) {
@@ -6712,7 +6759,7 @@ function renderAutoTradeUi() {
         }
         if (onButton) {
             onButton.disabled = !serverAutoTradeStateLoaded
-                || riskLocked
+                || SESSION_VAULT.serverRiskState?.isHardLocked === true
                 || st.globalKillSwitch === true;
             onButton.className = enabled
                 ? "py-2.5 rounded-xl groww-btn-green text-white shadow-md transition active:scale-95"
@@ -6765,11 +6812,16 @@ function renderAutoTradeUi() {
 async function syncAutoTradeState() {
     if (!hasFastApiSession()) return false;
     try {
-        const res = await fastApiRequest("/automation/settings");
-        if (!res.ok || !res.data?.automation) {
+        const res = await fastApiRequest("/automation/status");
+        const automation = res.data?.automation || res.data?.status;
+        if (!res.ok || !automation) {
             throw new Error(res.data?.detail || `Automation status request failed (${res.status})`);
         }
-        window.AUTO_TRADE_STATE = res.data.automation;
+        window.AUTO_TRADE_STATE = {
+            ...automation,
+            crypto_enabled: automation.crypto_enabled ?? automation.cryptoEnabled,
+            india_enabled: automation.india_enabled ?? automation.indiaEnabled
+        };
         serverAutoTradeStateLoaded = true;
         renderAutoTradeUi();
         await pollBackendOpportunities();
@@ -6826,9 +6878,7 @@ async function toggleMarketAutoTrade(market, enableBool) {
     if (!masterSession && !checkProAccess()) return;
     if (!["CRYPTO", "INDIA"].includes(market)) return;
     if (enableBool && (
-        !serverRiskStateLoaded
-        || riskPnlSyncFailed
-        || !serverAutoTradeStateLoaded
+        !serverAutoTradeStateLoaded
         || SESSION_VAULT.serverRiskState?.isHardLocked === true
         || window.AUTO_TRADE_STATE?.globalKillSwitch === true
     )) {
@@ -6838,18 +6888,30 @@ async function toggleMarketAutoTrade(market, enableBool) {
     const threshold = 95;
     if (enableBool && !confirm(`Enable ${market} paper auto-trading?\n\nOnly server-validated opportunities scoring at least ${threshold}/100 can be considered. Manual opportunities require 90+. Live broker execution remains disabled.`)) return;
 
-    const res = await fastApiRequest("/automation/settings", {
-        method: "PUT",
-        body: { [`${market.toLowerCase()}_enabled`]: enableBool }
-    });
-    if (res.ok && res.data?.automation) {
-        window.AUTO_TRADE_STATE = { ...window.AUTO_TRADE_STATE, ...res.data.automation };
+    try {
+        const res = await fastApiRequest("/automation/status", {
+            method: "PUT",
+            body: { [`${market.toLowerCase()}_enabled`]: enableBool }
+        });
+        const automation = res.data?.automation || res.data?.status;
+        const key = `${market.toLowerCase()}_enabled`;
+        const camelKey = `${market.toLowerCase()}Enabled`;
+        if (!res.ok || !automation || (automation[key] ?? automation[camelKey]) !== enableBool) {
+            const detail = typeof res.data?.detail === "string"
+                ? res.data.detail
+                : JSON.stringify(res.data?.detail || "Server did not confirm the requested state");
+            throw new Error(`HTTP ${res.status || "network error"}: ${detail}`);
+        }
+        window.AUTO_TRADE_STATE = {
+            ...window.AUTO_TRADE_STATE,
+            ...automation,
+            crypto_enabled: automation.crypto_enabled ?? automation.cryptoEnabled,
+            india_enabled: automation.india_enabled ?? automation.indiaEnabled
+        };
         renderAutoTradeUi();
-    } else {
-        const detail = typeof res.data?.detail === "string"
-            ? res.data.detail
-            : JSON.stringify(res.data?.detail || "Request failed");
-        alert(detail);
+    } catch (error) {
+        alert(`Auto-trade ${enableBool ? "enable" : "disable"} failed: ${error.message || error}`);
+        await syncAutoTradeState();
     }
 }
 
@@ -6948,20 +7010,34 @@ function setIpoNewsLang(tl) {
 async function fetchRealIpoNews() {
     const box = document.getElementById("ipoNewsFeedContainer");
     if (!box) return;
-    box.innerHTML = `<p class="text-[9.5px] text-slate-500 font-mono text-center py-3"><i class="fa-solid fa-spinner animate-spin text-[#00d09c] mr-1"></i> Loading IPO news in ${activeIpoNewsLang.toUpperCase()}...</p>`;
+    const requestSequence = ++ipoNewsRequestSequence;
+    if (!box.querySelector("[data-ipo-news-card]")) {
+        box.innerHTML = `<p class="text-[9.5px] text-slate-500 font-mono text-center py-3"><i class="fa-solid fa-spinner animate-spin text-[#00d09c] mr-1"></i> Loading IPO news in ${activeIpoNewsLang.toUpperCase()}...</p>`;
+    }
 
     const res = await secureApiCall("ipo_news_feed", {
         method: "GET",
-        query: `tl=${encodeURIComponent(activeIpoNewsLang)}`
+        query: `tl=${encodeURIComponent(activeIpoNewsLang)}`,
+        timeoutMs: 60000
     });
+    if (requestSequence !== ipoNewsRequestSequence) return;
     if (!res.ok || !res.data?.success || !Array.isArray(res.data.items) || res.data.items.length === 0) {
-        box.innerHTML = `<p class="text-[9.5px] text-[#eb5b3c] font-mono text-center py-2">IPO news feed unavailable right now.</p>`;
+        if (!box.querySelector("[data-ipo-news-card]")) {
+            box.innerHTML = `<p class="text-[9.5px] text-[#eb5b3c] font-mono text-center py-2">IPO news feed unavailable right now.</p>`;
+        }
         return;
     }
 
     box.innerHTML = "";
+    if (activeIpoNewsLang !== "en" && res.data.serverTranslated !== true) {
+        const translationNotice = document.createElement("p");
+        translationNotice.className = "text-[9px] text-amber-700 font-mono text-center py-1";
+        translationNotice.textContent = "Translation unavailable; showing the original IPO headlines and summaries.";
+        box.appendChild(translationNotice);
+    }
     res.data.items.forEach(item => {
         const row = document.createElement("div");
+        row.dataset.ipoNewsCard = "true";
         row.className = "p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1 cursor-pointer hover:border-[#00d09c]";
         row.addEventListener("click", () => {
             const prevLang = SESSION_VAULT.newsLang;

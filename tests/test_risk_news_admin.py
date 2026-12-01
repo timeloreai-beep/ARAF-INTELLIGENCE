@@ -48,6 +48,8 @@ def test_news_engine_polls_concurrently_and_deduplicates_by_source_item():
             content=(
                 b"<rss><channel><item><title>FII crude oil flows</title>"
                 + f"<link>https://example.test/market-news</link><pubDate>{published}</pubDate>".encode()
+                + b"<description>Indian funds adjusted their portfolios as crude prices changed. "
+                + b"The report describes how overseas and domestic flows could affect market sentiment.</description>"
                 + b"</item></channel></rss>"
             ),
         )
@@ -62,11 +64,34 @@ def test_news_engine_polls_concurrently_and_deduplicates_by_source_item():
         return first, second
 
     first, second = asyncio.run(run())
-    assert len(requests) == 5
-    assert len(first["items"]) == 3
-    assert len(second["items"]) == 3
+    assert len(requests) == 6
+    assert len(first["items"]) == 4
+    assert len(second["items"]) == 4
+    assert all(
+        "could affect market sentiment" in item["summary"]
+        for item in first["items"]
+    )
     assert first["priority_guard_active"]
     assert "coinpaprika" in first["providers"]
+    assert "bbc_business_rss" in first["providers"]
+
+
+def test_full_news_summary_uses_publisher_text_without_sync_gemini(monkeypatch):
+    engine = NewsEngine(Settings(_env_file=None, gemini_api_key="configured"))
+
+    def unexpected_sync_call(*_args, **_kwargs):
+        raise AssertionError("Summary generation must not block on synchronous Gemini")
+
+    monkeypatch.setattr(engine, "_llm_generate_impact", unexpected_sync_call)
+    summary = engine._generate_summary_with_impact({
+        "title": "Indian market rises",
+        "description": "Nifty gained as bank shares advanced. Broader market participation also improved.",
+        "eventCategory": "MARKET",
+        "priorityReasons": [],
+    })
+
+    assert "Nifty gained as bank shares advanced" in summary
+    assert "Broader market participation also improved" in summary
 
 
 def test_coinpaprika_free_adapter_returns_events_and_priority_market_signals():

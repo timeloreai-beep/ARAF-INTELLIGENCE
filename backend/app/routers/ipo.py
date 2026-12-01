@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -31,6 +31,8 @@ GOOGLE_NEWS_IPO_RSS = (
 )
 ECONOMIC_TIMES_IPO_RSS = "https://economictimes.indiatimes.com/markets/ipos/rssfeeds/1468151.cms"
 ECONOMIC_TIMES_MARKETS_RSS = "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
+MONEYCONTROL_NEWS_RSS = "https://www.moneycontrol.com/rss/latestnews.xml"
+LIVEMINT_MARKETS_RSS = "https://www.livemint.com/rss/markets"
 
 # Source priority for fallback
 SOURCE_PRIORITY = [
@@ -42,6 +44,8 @@ NEWS_SOURCES = [
     ("Google News", GOOGLE_NEWS_IPO_RSS, False),
     ("Economic Times IPO", ECONOMIC_TIMES_IPO_RSS, True),
     ("Economic Times Markets", ECONOMIC_TIMES_MARKETS_RSS, True),
+    ("Moneycontrol", MONEYCONTROL_NEWS_RSS, True),
+    ("Livemint", LIVEMINT_MARKETS_RSS, True),
 ]
 
 # Cache TTLs (seconds)
@@ -90,6 +94,23 @@ RSS_HEADERS = {
 # Retry config
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 1.0
+
+
+class _MetaDescriptionParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.descriptions: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta":
+            return
+        values = {key.lower(): value for key, value in attrs if value}
+        name = (values.get("name") or values.get("property") or "").lower()
+        content = values.get("content")
+        if name in {"description", "og:description", "twitter:description"} and content:
+            cleaned = " ".join(html.unescape(content).split())
+            if cleaned and cleaned not in self.descriptions:
+                self.descriptions.append(cleaned)
 
 
 class _HTMLTableParser(HTMLParser):
@@ -234,7 +255,9 @@ def _parse_rss_items(payload: bytes, source: str, filter_ipo: bool) -> list[dict
             for child in list(element)
         }
         title = fields.get("title", "")
-        description = re.sub(r"<[^>]*>", " ", fields.get("description", ""))
+        description = re.sub(
+            r"<[^>]*>", " ", fields.get("description") or fields.get("encoded") or fields.get("content:encoded", "")
+        )
         description = re.sub(r"\s+", " ", html.unescape(description)).strip()
         if not title or (filter_ipo and not any(term in f"{title} {description}".lower() for term in terms)):
             continue
@@ -254,6 +277,10 @@ def _parse_rss_items(payload: bytes, source: str, filter_ipo: bool) -> list[dict
     return items
 
 
+def _has_multiple_sentences(text: str) -> bool:
+    return len(re.findall(r"[.!?](?:\s|$)", text.strip())) >= 2
+
+
 def _number(value: Any) -> float | None:
     if value is None or value == "":
         return None
@@ -267,8 +294,9 @@ def _number(value: Any) -> float | None:
 class IPODataService:
     """Centralized IPO data fetching with multi-source fallback and caching."""
 
-    def __init__(self, redis_client=None):
+    def __init__(self, redis_client=None, *, transport: httpx.AsyncBaseTransport | None = None):
         self.redis = redis_client
+        self.transport = transport
         self._session: Optional[httpx.AsyncClient] = None
 
     async def _get_session(self) -> httpx.AsyncClient:
@@ -277,6 +305,7 @@ class IPODataService:
                 timeout=httpx.Timeout(20),
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 follow_redirects=True,
+                transport=self.transport,
             )
         return self._session
 
@@ -302,6 +331,89 @@ class IPODataService:
             return await self.redis.set_json(key, value, ttl_seconds=ttl)
         except Exception:
             return False
+
+    async def _enrich_headline_only_ipo_items(self, items: list[dict]) -> None:
+        allowed_hosts = (
+            "moneycontrol.com",
+            "economictimes.indiatimes.com",
+            "livemint.com",
+            "chittorgarh.com",
+        )
+        candidates = []
+        for item in items:
+            title = str(item.get("title") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            normalized_title = re.sub(r"\W+", "", title).casefold()
+            normalized_summary = re.sub(r"\W+", "", summary).casefold()
+            if not title or (
+                normalized_summary != normalized_title
+                and _has_multiple_sentences(summary)
+            ):
+                continue
+            host = (urlsplit(str(item.get("link") or "")).hostname or "").lower()
+            if any(host == domain or host.endswith(f".{domain}") for domain in allowed_hosts):
+                candidates.append(item)
+
+        if candidates[:10]:
+            session = await self._get_session()
+            semaphore = asyncio.Semaphore(4)
+
+            async def fetch_description(item: dict) -> None:
+                async with semaphore:
+                    try:
+                        response = await session.get(
+                            item["link"],
+                            headers=DEFAULT_HEADERS,
+                            timeout=httpx.Timeout(5),
+                            follow_redirects=False,
+                        )
+                        if response.status_code != 200:
+                            return
+                        parser = _MetaDescriptionParser()
+                        parser.feed(response.text[:500_000])
+                        title = str(item.get("title") or "").strip()
+                        normalized_title = re.sub(r"\W+", "", title).casefold()
+                        descriptions = [
+                            text for text in parser.descriptions
+                            if re.sub(r"\W+", "", text).casefold() != normalized_title
+                        ]
+                        existing = str(item.get("summary") or "").strip()
+                        additions = [
+                            text for text in descriptions
+                            if text.casefold() not in existing.casefold()
+                        ]
+                        summary_parts = [existing] if existing and existing.casefold() != title.casefold() else []
+                        summary_parts.extend(additions)
+                        summary = " ".join(summary_parts).strip()
+                        if summary:
+                            if not _has_multiple_sentences(summary):
+                                summary = f"{title}. {summary}"
+                            item["description"] = summary
+                            item["summary"] = summary
+                    except (httpx.HTTPError, ValueError, UnicodeError) as exc:
+                        logger.warning(
+                            "IPO article summary unavailable from %s: %s",
+                            item.get("newsSource", "publisher"),
+                            type(exc).__name__,
+                        )
+
+            await asyncio.gather(*(fetch_description(item) for item in candidates[:10]))
+
+        for item in items:
+            title = str(item.get("title") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            normalized_title = re.sub(r"\W+", "", title).casefold()
+            normalized_summary = re.sub(r"\W+", "", summary).casefold()
+            if not summary or normalized_summary == normalized_title:
+                source = str(item.get("newsSource") or "Publisher")
+                summary = (
+                    f"{title}. {source} did not provide a detailed feed summary; "
+                    "open the publisher link for the full report."
+                )
+            elif not _has_multiple_sentences(summary):
+                summary = f"{title}. {summary}"
+            item["summary"] = summary
+            item["description"] = summary
 
     async def _fetch_with_retry(
         self,
@@ -492,6 +604,7 @@ class IPODataService:
         cache_key = self._cache_key("news", lang)
         cached = await self._get_cached(cache_key)
         if cached:
+            await self._enrich_headline_only_ipo_items(cached)
             return cached
 
         responses = await asyncio.gather(
@@ -522,6 +635,7 @@ class IPODataService:
                 seen_titles.add(title)
                 unique_items.append(item)
 
+        await self._enrich_headline_only_ipo_items(unique_items)
         await self._set_cached(self._cache_key("news", lang), unique_items, CACHE_TTL_NEWS)
         return unique_items
 
@@ -707,19 +821,26 @@ async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
         semaphore = asyncio.Semaphore(4)
 
         async def translate_item(item: dict) -> int:
-            count = 0
-            for field in ("title", "summary"):
-                text = str(item.get(field) or item.get("description") or "").strip()
+            async def translate_field(field: str) -> tuple[str, str] | None:
+                text = str(item.get(field) or "").strip()
                 if not text:
-                    continue
+                    return None
                 async with semaphore:
                     translated = await engine._gemini_translate_async(text, language)
                 if translated and translated != text:
+                    return field, translated
+                return None
+
+            translations = await asyncio.gather(
+                *(translate_field(field) for field in ("title", "summary"))
+            )
+            for translation in translations:
+                if translation:
+                    field, translated = translation
                     item[f"{field}_{language}"] = translated
                     if field == "summary":
                         item[f"description_{language}"] = translated
-                    count += 1
-            return count
+            return sum(1 for translation in translations if translation)
 
         translated_count = sum(await asyncio.gather(
             *(translate_item(item) for item in items[:15])

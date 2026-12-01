@@ -61,6 +61,7 @@ RSS_FEEDS = {
         )
         + "&hl=en-IN&gl=IN&ceid=IN:en"
     ),
+    "bbc_business_rss": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "moneycontrol_rss": "https://www.moneycontrol.com/rss/latestnews.xml",
     "economic_times_rss": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
     "coindesk_rss": "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -377,6 +378,12 @@ async def _rss(
             source,
             title=row.get("title"),
             url=row.get("link") or row.get("guid"),
+            description=(
+                row.get("description")
+                or row.get("summary")
+                or row.get("content:encoded")
+                or row.get("encoded")
+            ),
             published_at=row.get("pubdate") or row.get("published"),
         )
         if item:
@@ -413,6 +420,7 @@ class NewsEngine:
         self._source_status: dict[str, dict[str, Any]] = {}
         self._last_poll_at: str | None = None
         self._priority_until = 0.0
+        self._empty_retry_at = 0.0
         self._priority_events: list[dict[str, Any]] = []
         self._cache_restored = False
 
@@ -545,9 +553,17 @@ class NewsEngine:
                 for name, interval, fetch in specs
                 if now >= self._source_due.get(name, 0)
             ]
+            if not due and not self._latest and now >= self._empty_retry_at:
+                due = list(specs)
+                self._empty_retry_at = now + min(30, self.settings.rss_poll_seconds)
             if not due:
                 return self.snapshot()
 
+            if not self._latest:
+                self._empty_retry_at = max(
+                    self._empty_retry_at,
+                    now + min(30, self.settings.rss_poll_seconds),
+                )
             for name, interval, _ in due:
                 self._source_due[name] = now + interval
                 self._source_last_poll[name] = datetime.now(timezone.utc).isoformat()
@@ -620,10 +636,6 @@ class NewsEngine:
             for item in fresh_items:
                 item["summary"] = self._generate_summary_with_impact(item)
             
-            # Translate fresh items to all supported languages
-            if self.settings.gemini_api_key:
-                await self._translate_fresh_items(fresh_items)
-
             self._latest = sorted(
                 [*fresh_items, *self._latest],
                 key=lambda item: (not item.get("breaking", False), item["pubDate"]),
@@ -759,10 +771,9 @@ class NewsEngine:
                     logger.exception("Could not publish a priority news event to Firebase")
 
     def _generate_summary_with_impact(self, item: dict[str, Any]) -> str:
-        """Generate a full readable summary with market impact (bullish/bearish reason) using LLM."""
+        """Build a readable summary from publisher text without blocking on an LLM."""
         title = item.get("title", "") or ""
         description = item.get("description", "") or ""
-        category = item.get("eventCategory", "MARKET") or "MARKET"
         reasons = item.get("priorityReasons", []) or []
 
         clean_title = html.unescape(title).strip()
@@ -771,15 +782,8 @@ class NewsEngine:
         if not clean_title:
             return "No summary available."
 
-        # Build context-aware summary with LLM if available
-        if self.settings.gemini_api_key:
-            llm_summary = self._llm_generate_impact(clean_title, clean_desc, category, reasons)
-            if llm_summary:
-                return llm_summary
-
-        # Fallback: keyword-based (existing logic)
         summary_parts = [clean_title]
-        if clean_desc:
+        if clean_desc and clean_desc.casefold() != clean_title.casefold():
             summary_parts.append(clean_desc)
 
         impact_parts = []
@@ -818,6 +822,11 @@ class NewsEngine:
         if impact_label:
             summary_parts.append(f"Trend:{impact_label}")
 
+        if len(summary_parts) == 1:
+            summary_parts.append(
+                "The linked report provides the source details; market impact will depend "
+                "on follow-up developments and investor response."
+            )
         summary = ". ".join(summary_parts)
         return summary if summary else clean_title
 

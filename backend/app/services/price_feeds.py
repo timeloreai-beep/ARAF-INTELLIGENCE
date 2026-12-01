@@ -175,7 +175,7 @@ class FeedWorker(ABC):
 class BinanceSpotFeedWorker(FeedWorker):
     """Binance Spot WebSocket feed for crypto assets."""
 
-    BASE_URL = "wss://stream.binance.com:9443/ws"
+    BASE_URL = "wss://data-stream.binance.vision/ws"
     RECONNECT_DELAY = 2.0
     MAX_RECONNECT_DELAY = 30.0
     PING_INTERVAL = 20.0

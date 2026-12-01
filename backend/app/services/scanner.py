@@ -10,6 +10,8 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
+_BINANCE_TICKER_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
+
 
 class UniverseScanner:
     def __init__(self, concurrency: int = 40) -> None:
@@ -149,7 +151,7 @@ class UniverseScanner:
     async def _scan_crypto_binance(self, limit: int | None) -> list[dict]:
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                "https://api.binance.com/api/v3/ticker/24hr",
+                _BINANCE_TICKER_24HR_URL,
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as response:
                 response.raise_for_status()

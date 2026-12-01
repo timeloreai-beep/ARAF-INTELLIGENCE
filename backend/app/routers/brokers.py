@@ -442,20 +442,52 @@ async def save_broker_vault(
 ) -> dict:
     await _require_approved_broker_user(request, subject)
     try:
-        encrypted = encrypt_broker_session(str(payload.payload))
+        vault_payload = dict(payload.payload)
+        if payload.broker == "COINDCX":
+            settings = get_settings()
+            api_key = str(vault_payload.get("coindcxKey") or settings.coindcx_api_key).strip()
+            api_secret = str(vault_payload.get("coindcxSecret") or settings.coindcx_api_secret).strip()
+            if not api_key:
+                raise HTTPException(status_code=400, detail="Missing COINDCX_API_KEY")
+            if not api_secret:
+                raise HTTPException(status_code=400, detail="Missing COINDCX_API_SECRET")
+            adapter = CoinDCXAdapter(api_key=api_key, api_secret=api_secret)
+            balance = await adapter.get_balance()
+            if balance.get("linked") is not True:
+                raise HTTPException(status_code=502, detail="CoinDCX wallet balance verification failed")
+            vault_payload = {"coindcxKey": api_key, "coindcxSecret": api_secret}
+        encrypted = encrypt_broker_session(str(vault_payload))
         persistence = await _store_broker_vault(
             request, subject, payload.broker, encrypted
         )
+        if payload.broker == "COINDCX":
+            adapters = getattr(request.app.state, "coindcx_adapters", None)
+            if adapters is not None:
+                previous = adapters.pop(subject, None)
+                if previous:
+                    await previous.stop_watchdog()
         return {
             "success": True,
             "linked": True,
             "broker": payload.broker,
             "persistence": {"health": persistence},
+            **({"balance": balance, "verified": True} if payload.broker == "COINDCX" else {}),
         }
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as exc:
+        reason = exc.response.reason_phrase or "Unknown error"
+        detail = f"CoinDCX API rejected wallet verification: HTTP {exc.response.status_code} {reason}"
+        raise HTTPException(status_code=502, detail=detail) from exc
+    except httpx.HTTPError as exc:
+        logger.warning("CoinDCX wallet verification transport failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"CoinDCX API request failed: {type(exc).__name__}") from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid vault payload") from exc
+        status_code = 502 if payload.broker == "COINDCX" else 400
+        detail = str(exc) if payload.broker == "COINDCX" else "Invalid vault payload"
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except (SQLAlchemyError, PyMongoError, OSError, TimeoutError) as exc:
         logger.exception("Broker vault save failed")
         raise HTTPException(status_code=503, detail="Could not save broker vault") from exc
@@ -526,9 +558,7 @@ async def shoonya_auto_login(
     await _require_approved_broker_user(request, subject)
 
     vault = await _get_broker_vault(request, subject, "SHOONYA")
-    persist_vault = vault is not None or bool(
-        body and body.uid and body.password and body.factor2
-    )
+    persist_vault = True
     if vault:
         try:
             decrypted = decrypt_broker_session(vault.encrypted_payload)
@@ -541,6 +571,18 @@ async def shoonya_auto_login(
         vault_data = {}
 
     settings = get_settings()
+    supplied_factor2 = (body.factor2 or "").strip() if body else ""
+    direct_factor2 = (
+        supplied_factor2.upper()
+        if re.fullmatch(r"\d{6}", supplied_factor2)
+        or re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", supplied_factor2.upper())
+        else None
+    )
+    factor2_secret = (
+        supplied_factor2
+        if supplied_factor2 and direct_factor2 is None
+        else vault_data.get("shoonyaFactor2") or settings.shoonya_totp_secret
+    )
     vault_data = {
         **vault_data,
         "shoonyaUid": (
@@ -553,11 +595,7 @@ async def shoonya_auto_login(
             if body and body.password
             else vault_data.get("shoonyaPwd") or settings.shoonya_password
         ),
-        "shoonyaFactor2": (
-            body.factor2
-            if body and body.factor2
-            else vault_data.get("shoonyaFactor2") or settings.shoonya_totp_secret
-        ),
+        "shoonyaFactor2": factor2_secret,
         "shoonyaVendorCode": (
             body.vendorCode.strip().upper()
             if body and body.vendorCode
@@ -570,21 +608,26 @@ async def shoonya_auto_login(
         ),
         "shoonyaToken": vault_data.get("shoonyaToken") or "",
     }
-    if not all(
-        vault_data.get(field)
-        for field in ("shoonyaUid", "shoonyaPwd", "shoonyaFactor2", "shoonyaApiKey")
+    missing = []
+    for field, name in (
+        ("shoonyaUid", "SHOONYA_USER_ID"),
+        ("shoonyaPwd", "SHOONYA_PASSWORD"),
+        ("shoonyaApiKey", "SHOONYA_API_KEY"),
     ):
-        raise HTTPException(
-            status_code=404,
-            detail="Shoonya credentials are missing from the vault and server environment",
-        )
+        if not vault_data.get(field):
+            missing.append(name)
+    if not direct_factor2 and not factor2_secret:
+        missing.append("SHOONYA_TOTP_SECRET (or 6-digit OTP/PAN)")
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Missing Shoonya credential: {', '.join(missing)}")
 
-    if body and body.uid and body.password and body.factor2:
+    if body and (body.uid or body.password or body.factor2 or body.apiKey):
         try:
             encrypted = encrypt_broker_session(str(vault_data))
             await _store_broker_vault(request, subject, "SHOONYA", encrypted)
-        except (RuntimeError, ValueError) as exc:
-            logger.warning("Shoonya credentials could not be persisted: %s", type(exc).__name__)
+        except (RuntimeError, ValueError, SQLAlchemyError, PyMongoError, OSError, TimeoutError) as exc:
+            logger.exception("Shoonya credentials could not be persisted")
+            raise HTTPException(status_code=503, detail="Could not persist Shoonya credentials") from exc
 
     redis = request.app.state.redis
     adapter = ShoonyaAdapter(
@@ -592,6 +635,7 @@ async def shoonya_auto_login(
         user_id=vault_data.get("shoonyaUid") or None,
         password=vault_data.get("shoonyaPwd") or None,
         totp_secret=vault_data.get("shoonyaFactor2") or None,
+        factor2=direct_factor2,
         vendor_code=vault_data.get("shoonyaVendorCode") or None,
         api_key=vault_data.get("shoonyaApiKey") or None,
         session_token=vault_data.get("shoonyaToken") or None,
@@ -606,8 +650,9 @@ async def shoonya_auto_login(
             try:
                 encrypted = encrypt_broker_session(str(vault_data))
                 await _store_broker_vault(request, subject, "SHOONYA", encrypted)
-            except (RuntimeError, ValueError) as exc:
-                logger.warning("Authenticated Shoonya token vault update failed: %s", type(exc).__name__)
+            except (RuntimeError, ValueError, SQLAlchemyError, PyMongoError, OSError, TimeoutError) as exc:
+                logger.exception("Authenticated Shoonya token vault update failed")
+                raise HTTPException(status_code=503, detail="Could not persist Shoonya session") from exc
         await _cache_shoonya_session(request, subject, adapter)
         # Set Shoonya session in price feed manager for 1s polling
         if hasattr(request.app.state, "price_feed_manager"):
@@ -1128,11 +1173,8 @@ async def broker_balances(
     subject: str = Depends(current_subject),
 ) -> dict:
     await _require_approved_broker_user(request, subject)
-    database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Broker vault storage is unavailable")
-    shoonya_vault = await database.get_broker_vault(subject, "SHOONYA")
-    coindcx_vault = await database.get_broker_vault(subject, "COINDCX")
+    shoonya_vault = await _get_broker_vault(request, subject, "SHOONYA")
+    coindcx_vault = await _get_broker_vault(request, subject, "COINDCX")
     shoonya = {"linked": shoonya_vault is not None, "status": "UNAVAILABLE", "cash": 0}
     coindcx = {
         "linked": coindcx_vault is not None,
@@ -1160,5 +1202,5 @@ async def broker_balances(
                 "inrBalance": float(balance.get("inr_deposit", 0) or 0),
             })
         except (RuntimeError, ValueError, httpx.HTTPError) as exc:
-            raise HTTPException(status_code=502, detail="CoinDCX balance is unavailable") from exc
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"success": True, "shoonya": shoonya, "coindcx": coindcx, "read_only": True}

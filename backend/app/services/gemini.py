@@ -13,7 +13,6 @@ GEMINI_MODEL_PRIORITY = (
     "gemini-3.5-flash",
     "gemini-3.8-flash",
     "gemini-flash-latest",
-    "gemini-2.5-flash",
 )
 GEMINI_REQUEST_TIMEOUT_SECONDS = 8.0
 _GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"

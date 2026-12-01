@@ -39,8 +39,14 @@ class Settings(BaseSettings):
     shoonya_api_key: str = ""
     shoonya_user_id: str = ""
     shoonya_password: str = ""
-    shoonya_totp_secret: str = ""
-    shoonya_vendor_code: str = ""
+    shoonya_totp_secret: str = Field(
+        default="",
+        validation_alias=AliasChoices("SHOONYA_TOTP_SECRET", "SHOONYA_TOTP_KEY"),
+    )
+    shoonya_vendor_code: str = Field(
+        default="",
+        validation_alias=AliasChoices("SHOONYA_VENDOR_CODE", "SHOONYA_VENDOR_KEY"),
+    )
 
     coindcx_api_key: str = ""
     coindcx_api_secret: str = ""

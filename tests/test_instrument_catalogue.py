@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -51,6 +53,7 @@ def test_search_api_uses_complete_local_catalogue(monkeypatch):
     monkeypatch.setattr(catalogue, "_load_binance", binance)
     monkeypatch.setattr(catalogue, "_load_coindcx", coindcx)
     monkeypatch.setattr(terminal, "instrument_catalogue", catalogue)
+    asyncio.run(catalogue._load(refresh=True))
 
     with TestClient(_catalogue_app()) as client:
         mrf = client.get("/api/market/search", params={"q": "MRF"}).json()
@@ -75,6 +78,25 @@ def test_search_api_uses_complete_local_catalogue(monkeypatch):
         "BINANCE": 1,
         "COINDCX": 1,
     }
+
+
+def test_search_api_returns_popular_seed_symbols_without_waiting_for_catalogue(monkeypatch):
+    catalogue = InstrumentCatalogue()
+    monkeypatch.setattr(catalogue, "start_background_refresh", lambda: None)
+    monkeypatch.setattr(terminal, "instrument_catalogue", catalogue)
+
+    with TestClient(_catalogue_app()) as client:
+        results = {
+            symbol: client.get(
+                "/api/market/search",
+                params={"q": symbol},
+            ).json()
+            for symbol in ("MRF", "SBIN", "SOL")
+        }
+
+    assert results["MRF"]["items"][0]["orderKey"] == "MRF"
+    assert results["SBIN"]["items"][0]["orderKey"] == "SBIN"
+    assert results["SOL"]["items"][0]["orderKey"] == "SOLUSDT"
 
 
 def test_deep_scan_reports_universe_beyond_500(monkeypatch):

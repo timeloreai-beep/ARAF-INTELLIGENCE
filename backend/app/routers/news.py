@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from typing import Any, List, Optional
 from pydantic import BaseModel, Field
@@ -5,6 +8,7 @@ from pydantic import BaseModel, Field
 from ..dependencies import current_subject
 
 router = APIRouter(prefix="/news", tags=["news"])
+logger = logging.getLogger(__name__)
 
 
 class TranslateRequest(BaseModel):
@@ -22,7 +26,9 @@ def _add_summaries_to_snapshot(snapshot: dict[str, Any], engine: Any) -> dict[st
     """Add full summaries with market impact to each news item in the snapshot."""
     enriched_items = []
     for item in snapshot.get("items", [])[:50]:
-        summary = item.get("summary") or engine._generate_summary_with_impact(item)
+        summary = str(item.get("summary") or "").strip()
+        if not summary or summary.casefold() == str(item.get("title") or "").strip().casefold():
+            summary = engine._generate_summary_with_impact(item)
         enriched_items.append({
             **item,
             "summary": summary,
@@ -53,7 +59,10 @@ async def news_article(
 ) -> dict:
     items = request.app.state.news_engine.snapshot().get("items", [])
     item = next(
-        (entry for entry in items if isinstance(entry, dict) and entry.get("link") == url),
+        (
+            entry for entry in items
+            if isinstance(entry, dict) and (entry.get("link") or entry.get("url")) == url
+        ),
         None,
     )
     if item is None:
@@ -104,22 +113,40 @@ async def translate_news(
     if not engine.settings.gemini_api_key:
         return TranslateResponse(success=False, items=payload.items)
     
-    translated_items = []
-    translated_count = 0
-    for item in payload.items:
+    semaphore = asyncio.Semaphore(4)
+
+    async def translate_item(item: dict) -> tuple[dict, int]:
         translated_item = dict(item)
-        for lang in payload.target_langs:
-            for field in payload.fields:
-                text = item.get(field, "")
-                if not text:
-                    continue
+        jobs = [
+            (lang, field, str(item.get(field) or "").strip())
+            for lang in payload.target_langs
+            for field in payload.fields
+            if str(item.get(field) or "").strip()
+        ]
+
+        async def translate_field(lang: str, field: str, text: str) -> tuple[str, str] | None:
+            async with semaphore:
                 try:
                     translated = await engine._gemini_translate_async(text, lang)
-                    if translated and translated != text:
-                        translated_item[f"{field}_{lang}"] = translated
-                        translated_count += 1
-                except Exception:
-                    continue
-        translated_items.append(translated_item)
-    
+                except RuntimeError as exc:
+                    logger.warning("News translation failed for %s/%s: %s", lang, field, exc)
+                    return None
+            if translated and translated != text:
+                return f"{field}_{lang}", translated
+            return None
+
+        translations = await asyncio.gather(
+            *(translate_field(lang, field, text) for lang, field, text in jobs)
+        )
+        translated_count = 0
+        for translation in translations:
+            if translation:
+                key, value = translation
+                translated_item[key] = value
+                translated_count += 1
+        return translated_item, translated_count
+
+    results = await asyncio.gather(*(translate_item(item) for item in payload.items))
+    translated_items = [item for item, _ in results]
+    translated_count = sum(count for _, count in results)
     return TranslateResponse(success=translated_count > 0, items=translated_items)

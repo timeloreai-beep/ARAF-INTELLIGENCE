@@ -8,6 +8,7 @@ from backend.app.services.scanner import UniverseScanner
 
 
 def test_crypto_scanner_sorts_all_markets_and_marks_deep_scan_eligibility(monkeypatch):
+    requested_urls = []
     rows = [
         {"symbol": "BTCUSDT", "lastPrice": "50000", "highPrice": "51000", "lowPrice": "49000", "priceChangePercent": "1", "volume": "10", "quoteVolume": "100000000"},
         {"symbol": "ETHUSDT", "lastPrice": "3000", "highPrice": "3100", "lowPrice": "2900", "priceChangePercent": "2", "volume": "20", "quoteVolume": "300000000"},
@@ -35,12 +36,16 @@ def test_crypto_scanner_sorts_all_markets_and_marks_deep_scan_eligibility(monkey
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, *_args, **_kwargs):
+        def get(self, url, **_kwargs):
+            requested_urls.append(url)
             return Response()
 
     monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
     result = asyncio.run(UniverseScanner().scan_crypto_binance(limit=2))
 
+    assert requested_urls == [
+        "https://data-api.binance.vision/api/v3/ticker/24hr"
+    ]
     assert [item["symbol"] for item in result] == ["BTCUPUSDT", "ETHUSDT"]
     assert all(item["data_source"] == "binance" for item in result)
     assert result[0]["eligible"] is False
@@ -151,7 +156,7 @@ def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monk
             return None
 
         def raise_for_status(self):
-            if "binance.com" in self.url:
+            if "data-api.binance.vision" in self.url:
                 raise scanner_module.aiohttp.ClientError("Binance unavailable")
 
         async def json(self):
@@ -232,7 +237,7 @@ def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monk
 
     assert [item["symbol"] for item in result] == ["BTCUSDT"]
     assert result[0]["data_source"] == "coinpaprika"
-    assert "api.binance.com" in calls[0]
+    assert "data-api.binance.vision" in calls[0]
     assert "api.coingecko.com" in calls[1]
     assert "api.coinpaprika.com" in calls[2]
 

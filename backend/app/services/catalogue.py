@@ -16,12 +16,20 @@ _FALLBACK_INSTRUMENTS = (
     ("BANKNIFTY", "NSE", "Nifty Bank", "BANKNIFTY", "", "index"),
     ("SENSEX", "BSE", "BSE Sensex", "SENSEX", "", "index"),
     ("MRF", "NSE", "MRF Limited", "MRF", "", "indian"),
+    ("SBIN", "NSE", "State Bank of India", "SBIN", "", "indian"),
     ("RELIANCE", "NSE", "Reliance Industries", "RELIANCE", "", "indian"),
     ("BTCUSDT", "BINANCE", "Bitcoin / USDT", "BTCUSDT", "", "crypto"),
     ("ETHUSDT", "BINANCE", "Ethereum / USDT", "ETHUSDT", "", "crypto"),
+    ("SOLUSDT", "BINANCE", "Solana / USDT", "SOLUSDT", "", "crypto"),
     ("BTCUSDT", "COINDCX", "Bitcoin / USDT", "BTCUSDT", "", "crypto"),
     ("ETHUSDT", "COINDCX", "Ethereum / USDT", "ETHUSDT", "", "crypto"),
+    ("SOLUSDT", "COINDCX", "Solana / USDT", "SOLUSDT", "", "crypto"),
 )
+_INDEX_YAHOO_SYMBOLS = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "SENSEX": "^BSESN",
+}
 
 
 def _value(lowered: dict[str, Any], *names: str) -> str:
@@ -36,15 +44,21 @@ class InstrumentCatalogue:
     """Cached compact index for public broker and crypto exchange catalogues."""
 
     TTL_SECONDS = 900
-    BINANCE_INFO_URL = "https://api.binance.com/api/v3/exchangeInfo"
+    BINANCE_INFO_URL = "https://data-api.binance.vision/api/v3/exchangeInfo"
     COINDCX_MARKETS_URL = "https://api.coindcx.com/exchange/v1/markets_details"
 
     def __init__(self) -> None:
-        self._records: list[tuple[str, str, str, str, str, str]] = []
-        self._counts: dict[str, int] = {}
-        self._status = "unloaded"
+        self._records = list(dict.fromkeys(_FALLBACK_INSTRUMENTS))
+        self._counts: dict[str, int] = {"fallback": len(self._records)}
+        self._status = "seed"
         self._loaded_at = 0.0
         self._lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task | None = None
+
+    def start_background_refresh(self) -> asyncio.Task | None:
+        if self._refresh_task is None or self._refresh_task.done():
+            self._refresh_task = asyncio.create_task(self._load(refresh=True))
+        return self._refresh_task
 
     async def _load(self, *, refresh: bool = False) -> None:
         if not refresh and self._records and time.monotonic() - self._loaded_at < self.TTL_SECONDS:
@@ -55,7 +69,9 @@ class InstrumentCatalogue:
 
             shoonya = ShoonyaAdapter()
             exchanges = ("NSE", "BSE", "NFO", "BFO")
-            records: dict[tuple[str, str], tuple[str, str, str, str, str, str]] = {}
+            records: dict[tuple[str, str], tuple[str, str, str, str, str, str]] = {
+                (row[1], row[0]): row for row in _FALLBACK_INSTRUMENTS
+            }
             counts: dict[str, int] = {}
             errors = []
             for exchange in exchanges:
@@ -68,6 +84,7 @@ class InstrumentCatalogue:
                     logger.warning("Could not load %s scrip master: %s", exchange, type(exc).__name__)
                     continue
                 exchange_count = 0
+                exchange_seen: set[str] = set()
                 for row in rows:
                     fields = {
                         str(key).strip().lower(): value
@@ -86,8 +103,9 @@ class InstrumentCatalogue:
                         symbol, exchange, name, underlying or symbol, token, kind,
                     )
                     key = (exchange, symbol)
-                    if key not in records:
+                    if symbol not in exchange_seen:
                         exchange_count += 1
+                        exchange_seen.add(symbol)
                     records[key] = record
                 counts[exchange] = exchange_count
                 del rows
@@ -103,6 +121,7 @@ class InstrumentCatalogue:
                     logger.warning("Could not load %s market catalogue: %s", provider, type(result).__name__)
                     continue
                 provider_count = 0
+                provider_seen: set[str] = set()
                 for row in result:
                     if provider == "BINANCE":
                         symbol = str(row.get("symbol") or "").upper()
@@ -125,13 +144,13 @@ class InstrumentCatalogue:
                         name = f"{base} / {quote}".strip(" /") or symbol
                     record = (symbol, provider, name, symbol, "", "crypto")
                     key = (provider, symbol)
-                    if key not in records:
+                    if symbol not in provider_seen:
                         provider_count += 1
+                        provider_seen.add(symbol)
                     records[key] = record
                 counts[provider] = provider_count
 
-            if not records:
-                records = {(row[1], row[0]): row for row in _FALLBACK_INSTRUMENTS}
+            if not any(counts.values()):
                 counts = {"fallback": len(records)}
                 status = "fallback"
             else:
@@ -172,9 +191,26 @@ class InstrumentCatalogue:
         page: int = 1,
         page_size: int = 50,
     ) -> dict[str, Any]:
-        await self._load()
         needle = query.strip().casefold()
         target = exchange.upper()
+        seed_match = any(
+            needle in value.casefold()
+            and (target == "ALL" or row[1] == target)
+            for row in _FALLBACK_INSTRUMENTS
+            for value in (row[0], row[2], row[3], row[1])
+        )
+        if self._status == "seed" and seed_match:
+            self.start_background_refresh()
+        else:
+            if self._refresh_task is None and (
+                self._status == "seed"
+                or time.monotonic() - self._loaded_at >= self.TTL_SECONDS
+            ):
+                self.start_background_refresh()
+            if self._refresh_task is not None:
+                await self._refresh_task
+            else:
+                await self._load()
         matches = [
             row for row in self._records
             if any(needle in value.casefold() for value in (row[0], row[2], row[3], row[1]))
@@ -190,6 +226,7 @@ class InstrumentCatalogue:
                 "orderKey": row[0],
                 "exchange": row[1],
                 "yahooSymbol": (
+                    _INDEX_YAHOO_SYMBOLS[row[0]] if row[5] == "index" and row[0] in _INDEX_YAHOO_SYMBOLS else
                     f"{row[0]}.BO" if row[1] in {"BSE", "BFO"} else
                     f"{row[0]}.NS" if row[1] in {"NSE", "NFO"} else ""
                 ),

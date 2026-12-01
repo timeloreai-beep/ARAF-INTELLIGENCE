@@ -600,11 +600,22 @@ def test_master_mode_stores_shoonya_session_and_coindcx_vault_without_redis(monk
     monkeypatch.setattr(brokers, "get_settings", lambda: settings)
 
     async def login(self):
+        assert self.factor2 == "123456"
         self.user_id = "MASTERTRADER"
         self.session_token = "shoonya-session-token"
         return {"stat": "Ok", "uname": "Personal Owner"}
 
+    async def get_balance(self):
+        return {
+            "spot_wallet_usdt": 10,
+            "futures_wallet_usdt": 5,
+            "inr_deposit": 100,
+            "linked": True,
+            "status": "LIVE",
+        }
+
     monkeypatch.setattr(brokers.ShoonyaAdapter, "login", login)
+    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_balance", get_balance)
 
     app = _client(authenticated=False, database=database, redis=DisabledRedis())
     with TestClient(app) as client:
@@ -644,7 +655,7 @@ def test_master_mode_stores_shoonya_session_and_coindcx_vault_without_redis(monk
         security.decrypt_broker_session(shoonya_vault.encrypted_payload)
     )["shoonyaToken"] == "shoonya-session-token"
     assert coindcx_response.status_code == 200
-    assert "Vault Error" not in coindcx_response.text
+    assert coindcx_response.json()["verified"] is True
     coindcx_vault = database.vaults[("master-terminal", "COINDCX")]
     assert ast.literal_eval(
         security.decrypt_broker_session(coindcx_vault.encrypted_payload)
@@ -656,6 +667,54 @@ def test_master_mode_stores_shoonya_session_and_coindcx_vault_without_redis(monk
     assert security.decrypt_broker_session(cached_session["session_token"]) == "shoonya-session-token"
 
 
+def test_master_mode_shoonya_login_uses_environment_totp_and_credentials(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+        shoonya_user_id="ENVTRADER",
+        shoonya_password="env-password",
+        shoonya_api_key="env-api-key",
+        shoonya_totp_secret="JBSWY3DPEHPK3PXP",
+        shoonya_vendor_code="ENV-VENDOR",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(brokers, "get_settings", lambda: settings)
+
+    async def login(self):
+        assert self.user_id == "ENVTRADER"
+        assert self.password == "env-password"
+        assert self.api_key == "env-api-key"
+        assert self.totp_secret == "JBSWY3DPEHPK3PXP"
+        assert self.factor2 is None
+        assert self.vendor_code == "ENV-VENDOR"
+        self.session_token = "env-backed-session"
+        return {"stat": "Ok", "uname": "Environment Trader"}
+
+    monkeypatch.setattr(brokers.ShoonyaAdapter, "login", login)
+    app = _client(authenticated=False, redis=SimpleNamespace(enabled=False))
+    with TestClient(app) as client:
+        master_login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        response = client.post(
+            "/brokers/shoonya/auto-login",
+            headers={"Authorization": f"Bearer {master_login.json()['access_token']}"},
+            json={},
+        )
+
+    assert response.status_code == 200
+    vault_data = ast.literal_eval(
+        security.decrypt_broker_session(
+            app.state.broker_vault_memory[("master-terminal", "SHOONYA")]
+        )
+    )
+    assert vault_data["shoonyaToken"] == "env-backed-session"
+
+
 def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(monkeypatch):
     settings = Settings(
         _env_file=None,
@@ -663,6 +722,8 @@ def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(m
         master_password="test-master-password",
         app_secret="test-application-secret",
         jwt_secret="test-jwt-secret",
+        coindcx_api_key="render-api-key",
+        coindcx_api_secret="render-api-secret",
     )
 
     class DisabledDatabase:
@@ -670,6 +731,20 @@ def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(m
 
     monkeypatch.setattr(auth, "get_settings", lambda: settings)
     monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(brokers, "get_settings", lambda: settings)
+
+    async def get_balance(self):
+        assert self.api_key == "render-api-key"
+        assert self.api_secret == "render-api-secret"
+        return {
+            "spot_wallet_usdt": 0,
+            "futures_wallet_usdt": 0,
+            "inr_deposit": 0,
+            "linked": True,
+            "status": "LIVE",
+        }
+
+    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_balance", get_balance)
     app = _client(
         authenticated=False,
         database=DisabledDatabase(),
@@ -685,17 +760,77 @@ def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(m
             headers={"Authorization": f"Bearer {master_login.json()['access_token']}"},
             json={
                 "broker": "COINDCX",
-                "payload": {
-                    "coindcxKey": "memory-key",
-                    "coindcxSecret": "memory-secret",
-                },
+                "payload": {"coindcxKey": "", "coindcxSecret": ""},
             },
+        )
+        balance_response = client.get(
+            "/brokers/balances",
+            headers={"Authorization": f"Bearer {master_login.json()['access_token']}"},
         )
 
     assert response.status_code == 200
+    assert response.json()["verified"] is True
     assert response.json()["persistence"]["health"] == "memory"
+    assert balance_response.status_code == 200
+    assert balance_response.json()["coindcx"]["status"] == "LIVE"
+    assert balance_response.json()["coindcx"]["inrBalance"] == 0
     memory_value = app.state.broker_vault_memory[("master-terminal", "COINDCX")]
     assert ast.literal_eval(security.decrypt_broker_session(memory_value)) == {
-        "coindcxKey": "memory-key",
-        "coindcxSecret": "memory-secret",
+        "coindcxKey": "render-api-key",
+        "coindcxSecret": "render-api-secret",
     }
+
+
+def test_master_mode_coindcx_vault_returns_exact_wallet_api_error(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+    )
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(brokers, "get_settings", lambda: settings)
+
+    async def fail_balance(self):
+        raise RuntimeError("CoinDCX API error: Invalid API key")
+
+    monkeypatch.setattr(brokers.CoinDCXAdapter, "get_balance", fail_balance)
+    app = _client(authenticated=False, redis=SimpleNamespace(enabled=False))
+    with TestClient(app) as client:
+        master_login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        response = client.post(
+            "/brokers/vault/save",
+            headers={"Authorization": f"Bearer {master_login.json()['access_token']}"},
+            json={
+                "broker": "COINDCX",
+                "payload": {"coindcxKey": "api-key", "coindcxSecret": "api-secret"},
+            },
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "CoinDCX API error: Invalid API key"
+    assert ("master-terminal", "COINDCX") not in getattr(app.state, "broker_vault_memory", {})
+
+
+def test_broker_session_encryption_uses_master_password_when_app_secrets_are_unset(monkeypatch):
+    settings = Settings(_env_file=None, master_password="master-only")
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+
+    encrypted = security.encrypt_broker_session("broker-session")
+
+    assert security.decrypt_broker_session(encrypted) == "broker-session"
+
+
+def test_shoonya_environment_key_aliases_are_supported():
+    settings = Settings(
+        _env_file=None,
+        SHOONYA_TOTP_KEY="BASE32SECRET",
+        SHOONYA_VENDOR_KEY="VENDOR-CODE",
+    )
+
+    assert settings.shoonya_totp_secret == "BASE32SECRET"
+    assert settings.shoonya_vendor_code == "VENDOR-CODE"

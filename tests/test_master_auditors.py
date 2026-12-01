@@ -119,6 +119,48 @@ def test_master_scan_cycle_updates_all_six_admin_statuses(monkeypatch):
     )
 
 
+def test_crypto_master_scan_uses_coindcx_candles_when_universe_discovery_fails(monkeypatch):
+    from backend.app import main
+
+    calls = []
+
+    class Scanner:
+        async def scan_crypto(self, _limit):
+            raise RuntimeError("Binance and fallback ticker providers unavailable")
+
+        async def get_crypto_closed_candles(self, symbol, *, interval, limit):
+            calls.append((symbol, interval, limit))
+            return [{"close": 100.0} for _ in range(30)]
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            universe_scanner=Scanner(),
+            market_master_statuses={},
+        )
+    )
+    monkeypatch.setattr(
+        main,
+        "evaluate_market_masters",
+        lambda *_args: {
+            "auditors": {
+                name: {"eligible": True, "confluence_pct": 90}
+                for name in ("Aahil", "Auto Crypto", "Manual Father")
+            }
+        },
+    )
+
+    asyncio.run(main._scan_master_market(app, "CRYPTO"))
+
+    assert calls == [("BTCUSDT", "5m", 120)]
+    assert {
+        key: (status["status"], status["state"])
+        for key, status in app.state.market_master_statuses.items()
+    } == {
+        key: ("ACTIVE", "LIVE")
+        for key in ("aahil", "auto_crypto", "manual_father")
+    }
+
+
 @pytest.mark.parametrize(
     ("market", "masters", "automated"),
     [

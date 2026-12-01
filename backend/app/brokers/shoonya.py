@@ -77,6 +77,7 @@ class ShoonyaAdapter(BrokerAdapter):
         user_id: str | None = None,
         password: str | None = None,
         totp_secret: str | None = None,
+        factor2: str | None = None,
         vendor_code: str | None = None,
         session_token: str | None = None,
     ) -> None:
@@ -86,6 +87,7 @@ class ShoonyaAdapter(BrokerAdapter):
         self.user_id = user_id if user_id is not None else settings.shoonya_user_id
         self.password = password if password is not None else settings.shoonya_password
         self.totp_secret = totp_secret if totp_secret is not None else settings.shoonya_totp_secret
+        self.factor2 = factor2
         self.vendor_code = vendor_code if vendor_code is not None else settings.shoonya_vendor_code
         self.session_token = session_token
         self.transport = transport
@@ -152,7 +154,7 @@ class ShoonyaAdapter(BrokerAdapter):
 
     async def login(self, *, force: bool = False) -> dict[str, Any]:
         # Bug #5: Cleanly guard missing totp_secret with config error
-        if not self.totp_secret:
+        if not self.totp_secret and not self.factor2:
             raise RuntimeError("SHOONYA_TOTP_SECRET is required for login; configure it in .env")
         token_key = f"broker:shoonya:session:{self.user_id or 'unconfigured'}"
         lock_key = f"{token_key}:login-lock"
@@ -194,7 +196,7 @@ class ShoonyaAdapter(BrokerAdapter):
     async def _authenticate_and_cache(self, token_key: str) -> dict[str, Any]:
         if not all((self.api_key, self.user_id, self.password)):
             raise RuntimeError("Shoonya credentials are incomplete")
-        totp = self._totp()
+        login_factor2 = self.factor2 or self._totp()
         password_hash = hashlib.sha256(self.password.encode()).hexdigest()
         appkey_hash = hashlib.sha256(f"{self.user_id}|{self.api_key}".encode()).hexdigest()
         vendor_code = self.vendor_code or f"{self.user_id}_U"
@@ -202,7 +204,7 @@ class ShoonyaAdapter(BrokerAdapter):
             "apkversion": "1.0.0",
             "uid": self.user_id,
             "pwd": password_hash,
-            "factor2": totp,
+            "factor2": login_factor2,
             "vc": vendor_code,
             "appkey": appkey_hash,
             "imei": "araf_terminal_pro",
@@ -216,14 +218,34 @@ class ShoonyaAdapter(BrokerAdapter):
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
         await self.rate_limit_backoff.handle_response(response)
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            if response.status_code >= 400:
+                reason = response.reason_phrase or "Unknown error"
+                raise RuntimeError(
+                    f"Shoonya authentication failed: HTTP {response.status_code} {reason}"
+                ) from exc
+            raise RuntimeError("Shoonya returned an invalid authentication response") from exc
         if not isinstance(data, dict):
+            if response.status_code >= 400:
+                reason = response.reason_phrase or "Unknown error"
+                raise RuntimeError(
+                    f"Shoonya authentication failed: HTTP {response.status_code} {reason}"
+                )
             raise RuntimeError("Shoonya returned an invalid authentication response")
         if data.get("stat") != "Ok" or not data.get("susertoken"):
             error_msg = str(data.get("emsg", "")).strip()
             if any(term in error_msg for term in self.CONFLICT_DETECTION_TERMS):
                 self._set_conflict_detected()
-            detail = error_msg or "Shoonya rejected the authentication request"
+            detail = error_msg or (
+                f"HTTP {response.status_code} {response.reason_phrase}"
+                if response.status_code >= 400
+                else "Shoonya rejected the authentication request"
+            )
+            for secret in (self.password, self.api_key, self.totp_secret, self.factor2):
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
             raise RuntimeError(f"Shoonya authentication failed: {detail}")
         self.session_token = data["susertoken"]
         self._reset_reconnect_state()

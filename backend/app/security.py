@@ -17,9 +17,9 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 def _broker_session_key() -> bytes:
     settings = get_settings()
-    secret = settings.app_secret or settings.jwt_secret
+    secret = settings.app_secret or settings.jwt_secret or settings.master_password
     if not secret:
-        raise RuntimeError("APP_SECRET or JWT_SECRET is required to protect broker sessions")
+        raise RuntimeError("APP_SECRET, JWT_SECRET, or MASTER_PASSWORD is required to protect broker sessions")
     return hashlib.sha256(secret.encode()).digest()
 
 

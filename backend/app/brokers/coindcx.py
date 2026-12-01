@@ -235,6 +235,35 @@ class CoinDCXAdapter(BrokerAdapter):
         body = json.dumps(payload, separators=(",", ":"))
         return hmac.new(self.api_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
 
+    def _check_api_response(self, response: httpx.Response) -> Any:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        message = None
+        if isinstance(data, dict):
+            message = data.get("emsg") or data.get("error")
+            failed = str(data.get("status", "")).lower() in {"error", "failed"}
+            if not message and (failed or response.status_code >= 400):
+                message = data.get("message") or data.get("msg") or data.get("detail")
+            if (
+                not message
+                and not any(key in data for key in ("balances", "wallets", "data"))
+            ):
+                message = data.get("message")
+        if response.status_code >= 400 or message:
+            if not message:
+                message = f"HTTP {response.status_code} {response.reason_phrase or 'Unknown error'}"
+            message = str(message)
+            for secret in (self.api_key, self.api_secret):
+                if secret:
+                    message = message.replace(secret, "[redacted]")
+            raise RuntimeError(f"CoinDCX API error: {message}")
+        if data is None:
+            response.raise_for_status()
+            raise ValueError("CoinDCX returned an invalid wallet response")
+        return data
+
     async def get_quote(self, symbol: str, exchange: str = "COINDCX") -> BrokerQuote | None:
         if not await self.ensure_connected():
             raise RuntimeError("CoinDCX reconnect failed; quote not requested")
@@ -378,81 +407,69 @@ class CoinDCXAdapter(BrokerAdapter):
         """Get CoinDCX wallet balances (both spot and futures)."""
         if not self.api_key or not self.api_secret:
             raise RuntimeError("CoinDCX credentials are incomplete")
-        if not await self.ensure_connected():
-            raise RuntimeError("CoinDCX reconnect failed; balance not requested")
-        
-        # 1. Get Spot + INR balances from /exchange/v1/users/balances
+        self._connection_state = ConnectionState.DISCONNECTED
         spot_balance = 0.0
         inr_balance = 0.0
-        spot_error = None
         payload = {"timestamp": int(time.time() * 1000)}
         signature = self._signature(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
-            try:
-                await self.rate_limit_backoff.wait_before_request()
-                response = await client.post(
-                    f"{self.BASE_URL}/exchange/v1/users/balances",
-                    json=payload,
-                    headers={
-                        "X-AUTH-APIKEY": self.api_key,
-                        "X-AUTH-SIGNATURE": signature,
-                    },
-                )
-                await self.rate_limit_backoff.handle_response(response)
-                data = response.json()
-                
-                if isinstance(data, dict):
-                    balances = data.get("balances", data.get("data", []))
-                    if isinstance(balances, list):
-                        for balance in balances:
-                            if not isinstance(balance, dict):
-                                continue
-                            currency = balance.get("currency", "").upper()
-                            available = float(balance.get("available_balance", balance.get("available", 0)) or 0)
-                            locked = float(balance.get("locked_balance", balance.get("locked", 0)) or 0)
-                            total = available + locked
-                            
-                            if currency == "USDT":
-                                spot_balance += total
-                            elif currency == "INR":
-                                inr_balance += total
-            except (httpx.HTTPError, OSError, RuntimeError) as exc:
-                spot_error = str(exc)
-        
-        # 2. Get Futures wallet balance from /exchange/v1/derivatives/futures/wallets
+            await self.rate_limit_backoff.wait_before_request()
+            response = await client.post(
+                f"{self.BASE_URL}/exchange/v1/users/balances",
+                json=payload,
+                headers={
+                    "X-AUTH-APIKEY": self.api_key,
+                    "X-AUTH-SIGNATURE": signature,
+                },
+            )
+            await self.rate_limit_backoff.handle_response(response)
+            data = self._check_api_response(response)
+            balances = data.get("balances", data.get("data", [])) if isinstance(data, dict) else data
+            if not isinstance(balances, list):
+                raise ValueError("CoinDCX returned an invalid spot wallet response")
+            for balance in balances:
+                if not isinstance(balance, dict):
+                    continue
+                currency = str(balance.get("currency") or "").upper()
+                available = float(balance.get("available_balance", balance.get("available", 0)) or 0)
+                locked = float(balance.get("locked_balance", balance.get("locked", 0)) or 0)
+                total = available + locked
+                if currency == "USDT":
+                    spot_balance += total
+                elif currency == "INR":
+                    inr_balance += total
+
         futures_balance = 0.0
-        futures_error = None
         payload = {"timestamp": int(time.time() * 1000)}
         signature = self._signature(payload)
         async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
-            try:
-                await self.rate_limit_backoff.wait_before_request()
-                response = await client.post(
-                    f"{self.BASE_URL}/exchange/v1/derivatives/futures/wallets",
-                    json=payload,
-                    headers={
-                        "X-AUTH-APIKEY": self.api_key,
-                        "X-AUTH-SIGNATURE": signature,
-                    },
-                )
-                await self.rate_limit_backoff.handle_response(response)
-                futures_data = response.json()
-                
-                if isinstance(futures_data, dict):
-                    wallets = futures_data.get("wallets", futures_data.get("data", []))
-                    if isinstance(wallets, list):
-                        for wallet in wallets:
-                            if not isinstance(wallet, dict):
-                                continue
-                            currency = wallet.get("currency", "").upper()
-                            available = float(wallet.get("available_balance", wallet.get("available", 0)) or 0)
-                            locked = float(wallet.get("locked_balance", wallet.get("locked", 0)) or 0)
-                            total = available + locked
-                            if currency == "USDT":
-                                futures_balance += total
-            except (httpx.HTTPError, OSError, RuntimeError) as exc:
-                futures_error = str(exc)
-        
+            await self.rate_limit_backoff.wait_before_request()
+            response = await client.post(
+                f"{self.BASE_URL}/exchange/v1/derivatives/futures/wallets",
+                json=payload,
+                headers={
+                    "X-AUTH-APIKEY": self.api_key,
+                    "X-AUTH-SIGNATURE": signature,
+                },
+            )
+            await self.rate_limit_backoff.handle_response(response)
+            futures_data = self._check_api_response(response)
+            wallets = (
+                futures_data.get("wallets", futures_data.get("data", []))
+                if isinstance(futures_data, dict)
+                else futures_data
+            )
+            if not isinstance(wallets, list):
+                raise ValueError("CoinDCX returned an invalid futures wallet response")
+            for wallet in wallets:
+                if not isinstance(wallet, dict):
+                    continue
+                currency = str(wallet.get("currency") or "").upper()
+                available = float(wallet.get("available_balance", wallet.get("available", 0)) or 0)
+                locked = float(wallet.get("locked_balance", wallet.get("locked", 0)) or 0)
+                if currency == "USDT":
+                    futures_balance += available + locked
+
         result = {
             "spot_wallet_usdt": spot_balance,
             "futures_wallet_usdt": futures_balance,
@@ -460,8 +477,6 @@ class CoinDCXAdapter(BrokerAdapter):
             "linked": True,
             "status": "LIVE",
         }
-        if spot_error:
-            result["spot_error"] = spot_error
-        if futures_error:
-            result["futures_error"] = futures_error
+        self._reset_reconnect_state()
+        self._last_successful_ping = time.monotonic()
         return result
