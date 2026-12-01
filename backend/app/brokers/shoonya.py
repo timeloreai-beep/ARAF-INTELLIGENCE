@@ -40,6 +40,12 @@ class ReconnectState(Enum):
 class ShoonyaAdapter(BrokerAdapter):
     BASE_URL = "https://api.shoonya.com/NorenWClientTP"
     CANDLE_INTERVALS = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
+    SCRIP_MASTER_URLS = {
+        "NSE": "https://api.shoonya.com/NSE_symbols.txt.zip",
+        "BSE": "https://api.shoonya.com/BSE_symbols.txt.zip",
+        "NFO": "https://api.shoonya.com/NFO_symbols.txt.zip",
+        "BFO": "https://api.shoonya.com/BFO_symbols.txt.zip",
+    }
     OPTION_MASTER_URLS = {
         "NFO": "https://api.shoonya.com/NFO_symbols.txt.zip",
         "BFO": "https://api.shoonya.com/BFO_symbols.txt.zip",
@@ -310,16 +316,35 @@ class ShoonyaAdapter(BrokerAdapter):
         *,
         refresh: bool = False,
     ) -> list[dict[str, Any]]:
-        url = self.OPTION_MASTER_URLS.get(exchange)
-        if not url:
+        if exchange not in self.OPTION_MASTER_URLS:
             raise ValueError("Shoonya option master supports NFO or BFO")
+        rows = await self.get_scrip_master(exchange, refresh=refresh)
+        headers = {str(header).strip().lower() for header in rows[0]} if rows else set()
+        has_strike = "strikeprice" in headers or "strike" in headers
+        if not {
+            "exchange", "token", "lotsize", "symbol", "tradingsymbol",
+            "expiry", "instrument", "optiontype",
+        } <= headers or not has_strike:
+            raise RuntimeError("Shoonya option master is missing required columns")
+        return rows
+
+    async def get_scrip_master(
+        self,
+        exchange: str,
+        *,
+        refresh: bool = False,
+        cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        url = self.SCRIP_MASTER_URLS.get(exchange)
+        if not url:
+            raise ValueError("Shoonya scrip master supports NSE, BSE, NFO, or BFO")
         cached = self._option_master_cache.get(exchange)
-        if not refresh and cached and time.monotonic() - cached[0] < 900:
+        if cache and not refresh and cached and time.monotonic() - cached[0] < 900:
             return [dict(row) for row in cached[1]]
 
         async with self._option_master_lock:
             cached = self._option_master_cache.get(exchange)
-            if not refresh and cached and time.monotonic() - cached[0] < 900:
+            if cache and not refresh and cached and time.monotonic() - cached[0] < 900:
                 return [dict(row) for row in cached[1]]
             async with httpx.AsyncClient(timeout=20, transport=self.transport) as client:
                 await self.rate_limit_backoff.wait_before_request()
@@ -327,7 +352,7 @@ class ShoonyaAdapter(BrokerAdapter):
             await self.rate_limit_backoff.handle_response(response)
             payload = response.content
             if not payload or len(payload) > 25 * 1024 * 1024:
-                raise RuntimeError("Shoonya option master has an invalid size")
+                raise RuntimeError("Shoonya scrip master has an invalid size")
             try:
                 with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                     entries = [
@@ -335,22 +360,21 @@ class ShoonyaAdapter(BrokerAdapter):
                         if info.filename.lower().endswith(".txt")
                     ]
                     if len(entries) != 1 or entries[0].file_size > 100 * 1024 * 1024:
-                        raise RuntimeError("Shoonya option master archive is invalid")
+                        raise RuntimeError("Shoonya scrip master archive is invalid")
                     contents = archive.read(entries[0]).decode("utf-8-sig")
             except (zipfile.BadZipFile, UnicodeDecodeError, OSError) as exc:
-                raise RuntimeError("Shoonya option master could not be decoded") from exc
+                raise RuntimeError("Shoonya scrip master could not be decoded") from exc
             reader = csv.DictReader(io.StringIO(contents))
             headers = {str(header).strip().lower() for header in reader.fieldnames or []}
-            has_strike = "strikeprice" in headers or "strike" in headers
-            if not {
-                "exchange", "token", "lotsize", "symbol", "tradingsymbol",
-                "expiry", "instrument", "optiontype",
-            } <= headers or not has_strike:
-                raise RuntimeError("Shoonya option master is missing required columns")
+            if not {"exchange", "token"} <= headers or not (
+                {"symbol", "tradingsymbol"} & headers
+            ):
+                raise RuntimeError("Shoonya scrip master is missing required columns")
             rows = list(reader)
             if not rows:
-                raise RuntimeError("Shoonya option master is empty")
-            self._option_master_cache[exchange] = (time.monotonic(), rows)
+                raise RuntimeError("Shoonya scrip master is empty")
+            if cache and exchange in self.OPTION_MASTER_URLS:
+                self._option_master_cache[exchange] = (time.monotonic(), rows)
             return [dict(row) for row in rows]
 
     async def search_instrument(self, symbol: str, exchange: str) -> dict[str, Any]:

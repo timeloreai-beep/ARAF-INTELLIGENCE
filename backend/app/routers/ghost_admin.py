@@ -43,6 +43,27 @@ router = APIRouter(prefix="/admin/ghost", tags=["ghost-admin"])
 activation_router = APIRouter(prefix="/api/admin", tags=["admin-activation"])
 _attempts: dict[str, deque[float]] = {}
 _attempts_lock = threading.Lock()
+MASTER_STATUS_KEYS = (
+    "araf",
+    "aahil",
+    "auto_indian",
+    "auto_crypto",
+    "manual_mother",
+    "manual_father",
+)
+
+
+def _master_control_status(request: Request) -> tuple[dict[str, bool], dict]:
+    details = getattr(request.app.state, "market_master_statuses", {})
+    master_statuses = {
+        key: bool(
+            details.get(key)
+            and details[key].get("status") == "ACTIVE"
+            and details[key].get("eligible") is True
+        )
+        for key in MASTER_STATUS_KEYS
+    }
+    return master_statuses, details
 _MAX_LOGIN_FAILURES = 5
 _LOGIN_WINDOW_SECONDS = 900
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -109,8 +130,7 @@ async def get_control(
             logger.exception("Could not load persisted admin controls")
             raise HTTPException(status_code=503, detail="Admin control persistence is unavailable") from exc
     
-    master_statuses = {}
-    master_status_details = getattr(request.app.state, "market_master_statuses", {})
+    master_statuses, master_status_details = _master_control_status(request)
     master_status_keys = {
         "Araf": "araf",
         "Aahil": "aahil",
@@ -129,12 +149,9 @@ async def get_control(
                 or timestamp > latest_audits[status_key][0]
             ):
                 latest_audits[status_key] = (timestamp, result)
-    master_statuses = {
-        status_key: status.get("eligible") is True
-        for status_key, status in master_status_details.items()
-    }
     for status_key, (_, result) in latest_audits.items():
-        master_statuses.setdefault(status_key, result.get("eligible") is True)
+        if status_key not in master_status_details:
+            master_statuses[status_key] = result.get("eligible") is True
     
     return {
         "success": True,
@@ -503,11 +520,7 @@ async def activation_control(request: Request) -> dict:
                 detail="Admin control persistence is unavailable",
             ) from exc
 
-    details = getattr(request.app.state, "market_master_statuses", {})
-    master_statuses = {
-        key: value.get("eligible") is True
-        for key, value in details.items()
-    }
+    master_statuses, details = _master_control_status(request)
     return {
         "success": True,
         "auto_trade_enabled": bool(control and control.auto_trade_enabled),

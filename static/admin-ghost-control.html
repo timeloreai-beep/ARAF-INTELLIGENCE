@@ -252,19 +252,29 @@
                     };
                     Object.entries(masterStatusKeys).forEach(([elementId, statusKey]) => {
                         const pill = document.getElementById(elementId);
-                        const statuses = data.master_statuses || {};
                         const detail = data.master_status_details?.[statusKey];
-                        if (detail && detail.status === 'ACTIVE') {
+                        const scanTimestamp = detail?.last_scan_at || detail?.updated_at;
+                        const scanTime = scanTimestamp && !Number.isNaN(Date.parse(scanTimestamp))
+                            ? new Date(scanTimestamp).toLocaleTimeString('en-IN', { hour12: false })
+                            : '';
+                        const timeLabel = scanTime ? ` • ${scanTime}` : '';
+                        if (detail?.status === 'ACTIVE') {
                             const eligible = detail.eligible === true;
                             pill.className = 'pill healthy';
-                            pill.textContent = `ACTIVE • ${eligible ? 'ELIGIBLE' : 'NO TRADE'} • ${detail.score}%`;
-                        } else if (!Object.prototype.hasOwnProperty.call(statuses, statusKey)) {
+                            const score = Number.isFinite(Number(detail.score)) ? ` • ${detail.score}%` : '';
+                            pill.textContent = `ACTIVE • LIVE • ${eligible ? 'ELIGIBLE' : 'NO TRADE'}${score}${timeLabel}`;
+                        } else if (detail?.status === 'STANDBY') {
+                            pill.className = 'pill warning';
+                            pill.textContent = `STANDBY • MARKET CLOSED${timeLabel}`;
+                        } else if (detail?.status === 'DEGRADED') {
+                            pill.className = 'pill warning';
+                            pill.textContent = `DEGRADED • FEED LAG${timeLabel}`;
+                        } else if (detail?.status === 'SCANNING') {
+                            pill.className = 'pill unknown';
+                            pill.textContent = `SCANNING${timeLabel}`;
+                        } else {
                             pill.className = "pill unknown";
                             pill.textContent = "Awaiting live scan";
-                        } else {
-                            const eligible = statuses[statusKey] === true;
-                            pill.className = "pill " + (eligible ? "healthy" : "warning");
-                            pill.textContent = eligible ? "Eligible" : "Not eligible";
                         }
                     });
                 })

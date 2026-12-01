@@ -144,7 +144,7 @@ class GreeksResponse(BaseModel):
 class ScannerRequest(BaseModel):
     exchange: Literal["ALL", "NSE", "BSE", "CRYPTO"] = "ALL"
     eligible_only: bool = True
-    limit: int = Field(default=100, ge=1, le=5000)
+    limit: int | None = Field(default=None, ge=1)
 
 
 class EngineCandle(BaseModel):

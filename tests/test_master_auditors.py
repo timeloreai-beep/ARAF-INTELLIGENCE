@@ -45,6 +45,80 @@ def test_crypto_master_audit_uses_coindcx_candles():
     assert calls == [("BTCUSDT", {"interval": "5m", "limit": 120})]
 
 
+def test_master_scan_cycle_updates_all_six_admin_statuses(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import main
+    from backend.app.main import app
+
+    class Scanner:
+        async def scan_crypto(self, limit):
+            assert limit == 20
+            return [{"symbol": "BTCUSDT", "eligible": True}]
+
+        async def get_crypto_closed_candles(self, symbol, *, interval, limit):
+            assert (symbol, interval, limit) == ("BTCUSDT", "5m", 120)
+            return [{"close": 100.0} for _ in range(30)]
+
+    def evaluation(market, _candles):
+        names = (
+            ("Aahil", "Auto Crypto", "Manual Father")
+            if market == "CRYPTO"
+            else ("Araf", "Auto Indian", "Manual Mother")
+        )
+        return {
+            "market": market,
+            "auditors": {
+                name: {
+                    "direction": "BUY",
+                    "confluence_pct": 90.0,
+                    "eligible": True,
+                }
+                for name in names
+            },
+        }
+
+    monkeypatch.setattr(
+        main,
+        "get_india_market_status",
+        lambda: {"is_open": False},
+    )
+    monkeypatch.setattr(main, "evaluate_market_masters", evaluation)
+    monkeypatch.setattr(
+        app.state,
+        "database",
+        SimpleNamespace(enabled=False),
+        raising=False,
+    )
+    monkeypatch.setattr(app.state, "universe_scanner", Scanner(), raising=False)
+    monkeypatch.setattr(app.state, "market_master_statuses", {}, raising=False)
+
+    asyncio.run(main._run_master_scan_cycle(app))
+
+    response = TestClient(app).get("/api/admin/control")
+    assert response.status_code == 200
+    payload = response.json()
+    expected_keys = {
+        "araf",
+        "aahil",
+        "auto_indian",
+        "auto_crypto",
+        "manual_mother",
+        "manual_father",
+    }
+    assert set(payload["master_statuses"]) == expected_keys
+    assert set(payload["master_status_details"]) == expected_keys
+    assert all(
+        payload["master_status_details"][key]["status"] == "STANDBY"
+        for key in ("araf", "auto_indian", "manual_mother")
+    )
+    assert all(
+        payload["master_status_details"][key]["status"] == "ACTIVE"
+        and payload["master_status_details"][key]["state"] == "LIVE"
+        for key in ("aahil", "auto_crypto", "manual_father")
+    )
+
+
 @pytest.mark.parametrize(
     ("market", "masters", "automated"),
     [

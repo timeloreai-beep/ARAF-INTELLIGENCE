@@ -7,7 +7,7 @@ from backend.app.services import scanner as scanner_module
 from backend.app.services.scanner import UniverseScanner
 
 
-def test_crypto_scanner_returns_highest_turnover_usdt_pairs(monkeypatch):
+def test_crypto_scanner_sorts_all_markets_and_marks_deep_scan_eligibility(monkeypatch):
     rows = [
         {"symbol": "BTCUSDT", "lastPrice": "50000", "highPrice": "51000", "lowPrice": "49000", "priceChangePercent": "1", "volume": "10", "quoteVolume": "100000000"},
         {"symbol": "ETHUSDT", "lastPrice": "3000", "highPrice": "3100", "lowPrice": "2900", "priceChangePercent": "2", "volume": "20", "quoteVolume": "300000000"},
@@ -41,8 +41,100 @@ def test_crypto_scanner_returns_highest_turnover_usdt_pairs(monkeypatch):
     monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
     result = asyncio.run(UniverseScanner().scan_crypto_binance(limit=2))
 
-    assert [item["symbol"] for item in result] == ["ETHUSDT", "SOLUSDT"]
+    assert [item["symbol"] for item in result] == ["BTCUPUSDT", "ETHUSDT"]
     assert all(item["data_source"] == "binance" for item in result)
+    assert result[0]["eligible"] is False
+    assert result[1]["eligible"] is True
+
+
+def test_crypto_scanner_has_no_default_500_or_1000_market_cap(monkeypatch):
+    rows = [
+        {
+            "symbol": f"COIN{index}BTC",
+            "lastPrice": "1",
+            "highPrice": "1",
+            "lowPrice": "1",
+            "priceChangePercent": "0",
+            "volume": "10",
+            "quoteVolume": str(index + 1),
+        }
+        for index in range(1200)
+    ]
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return rows
+
+    class ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    result = asyncio.run(UniverseScanner().scan_crypto())
+
+    assert len(result) == 1200
+    assert result[0]["symbol"] == "COIN1199BTC"
+
+
+def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch):
+    calls = []
+
+    class Response:
+        status = 200
+
+        def __init__(self, start):
+            self.start = start
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self):
+            count = 500 if self.start == 0 else 123
+            return {
+                "totalCount": 623,
+                "data": [
+                    {"s": f"NSE:EQ{index}", "d": [
+                        f"EQ{index}", f"Equity {index}", "NSE", 100, 1, 50000,
+                        1, 2, 50, 0, 0, "Test", 101, 99,
+                    ]}
+                    for index in range(self.start, self.start + count)
+                ]
+            }
+
+    class ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, _url, *, json, **_kwargs):
+            calls.append(json["range"])
+            return Response(json["range"][0])
+
+    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    result = asyncio.run(UniverseScanner().scan_india_tradingview())
+
+    assert len(result) == 623
+    assert calls == [[0, 499], [500, 999]]
 
 
 def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monkeypatch):

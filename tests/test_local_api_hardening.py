@@ -114,6 +114,10 @@ def test_local_search_filters_exchange_and_returns_pagination(monkeypatch):
         async def get(self, *_args, **_kwargs):
             return Response()
 
+    async def unavailable_catalogue(*_args, **_kwargs):
+        raise terminal.httpx.ConnectError("catalogue unavailable")
+
+    monkeypatch.setattr(terminal.instrument_catalogue, "search", unavailable_catalogue)
     monkeypatch.setattr(terminal.httpx, "AsyncClient", lambda **_kwargs: Client())
     result = asyncio.run(
         terminal.search_market_instruments("BTC", "BINANCE", 1, 20, "paper-user")

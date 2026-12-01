@@ -22,7 +22,7 @@ def _add_summaries_to_snapshot(snapshot: dict[str, Any], engine: Any) -> dict[st
     """Add full summaries with market impact to each news item in the snapshot."""
     enriched_items = []
     for item in snapshot.get("items", [])[:50]:
-        summary = engine._generate_summary_with_impact(item)
+        summary = item.get("summary") or engine._generate_summary_with_impact(item)
         enriched_items.append({
             **item,
             "summary": summary,
@@ -59,8 +59,26 @@ async def news_article(
     if item is None:
         raise HTTPException(status_code=404, detail="Article is not in the local news feed")
 
-    article_title = str(item.get("title") or title).strip()
-    content = str(item.get("fullText") or item.get("content") or item.get("summary") or "").strip()
+    language = tl if tl in {"bn", "hi", "gu", "mr", "ta"} else ""
+    article_title = str(
+        (item.get(f"title_{language}") if language else None)
+        or item.get("title")
+        or title
+    ).strip()
+    translated_content = (
+        item.get(f"fullText_{language}")
+        or item.get(f"content_{language}")
+        or item.get(f"summary_{language}")
+        if language
+        else None
+    )
+    content = str(
+        translated_content
+        or item.get("fullText")
+        or item.get("content")
+        or item.get("summary")
+        or ""
+    ).strip()
     if not article_title and not content:
         raise HTTPException(status_code=404, detail="Article content is unavailable")
     paragraphs = [part.strip() for part in content.splitlines() if part.strip()]
@@ -87,6 +105,7 @@ async def translate_news(
         return TranslateResponse(success=False, items=payload.items)
     
     translated_items = []
+    translated_count = 0
     for item in payload.items:
         translated_item = dict(item)
         for lang in payload.target_langs:
@@ -98,8 +117,9 @@ async def translate_news(
                     translated = await engine._gemini_translate_async(text, lang)
                     if translated and translated != text:
                         translated_item[f"{field}_{lang}"] = translated
+                        translated_count += 1
                 except Exception:
                     continue
         translated_items.append(translated_item)
     
-    return TranslateResponse(success=True, items=translated_items)
+    return TranslateResponse(success=translated_count > 0, items=translated_items)

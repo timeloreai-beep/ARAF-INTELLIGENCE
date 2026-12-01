@@ -177,6 +177,8 @@ const SESSION_VAULT = {
     pinSessionToken: null,
     shoonyaLinked: false,
     coindcxLinked: false,
+    shoonyaLive: false,
+    coindcxLive: false,
     shoonyaStatus: "NOT_CONNECTED",
     coindcxStatus: "NOT_CONNECTED",
     voiceEnabled: true,
@@ -220,6 +222,8 @@ let currentSelectedAsset = null;
 let binanceWs = null;
 let binanceReconnectTimer = null;
 let binanceReconnectAttempts = 0;
+const cryptoWsLastTickAt = {};
+let cryptoFallbackPollBusy = false;
 let isServerOtpVerifiedThisSession = false;
 let currentNiftyPrice = 0;
 let activeNewsTab = "stock_only";
@@ -548,63 +552,6 @@ async function saveTerminalPreferences() {
 function toggleTerminalTheme() {
     applyTerminalTheme(terminalPreferences.theme === "dark" ? "light" : "dark");
     void saveTerminalPreferences();
-}
-
-async function testFastApiQuote(broker) {
-    const output = document.getElementById("apiFeedTestResult");
-    if (!output) return;
-    output.classList.remove("hidden");
-    output.textContent = "Checking authenticated read-only quote endpoint...";
-
-    try {
-        if (!auth.currentUser) throw new Error("Sign in first; Firebase authentication is required.");
-        const token = await auth.currentUser.getIdToken();
-        const sessionResponse = await fetch(`${FASTAPI_BASE_URL}/auth/session`, {
-            method: "POST",
-            headers: { "Authorization": `Bearer ${token}` },
-            cache: "no-store"
-        });
-        const sessionData = await sessionResponse.json().catch(() => ({}));
-        if (!sessionResponse.ok) {
-            throw new Error(`FastAPI session verification failed (${sessionResponse.status}).`);
-        }
-
-        let endpoint;
-        let body;
-        if (broker === "SHOONYA") {
-            const symbol = document.getElementById("apiShoonyaToken")?.value.trim();
-            const exchange = document.getElementById("apiShoonyaExchange")?.value;
-            if (!symbol) throw new Error("Enter the Shoonya instrument token.");
-            endpoint = "/brokers/test/shoonya/quote";
-            body = { symbol, exchange };
-        } else if (broker === "COINDCX") {
-            const symbol = document.getElementById("apiCoinDcxPair")?.value.trim();
-            if (!symbol) throw new Error("Enter a CoinDCX futures pair, such as BTCUSDT.");
-            endpoint = "/brokers/test/coindcx/quote";
-            body = { symbol };
-        } else {
-            throw new Error("Unknown broker quote test.");
-        }
-
-        const response = await fetch(`${FASTAPI_BASE_URL}${endpoint}`, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${token}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify(body),
-            cache: "no-store"
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-            const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
-            throw new Error(`API ${response.status}: ${detail}`);
-        }
-        data.session_persistence = sessionData.persistence;
-        output.textContent = JSON.stringify(data, null, 2);
-    } catch (error) {
-        output.textContent = `Feed test failed: ${error.message || "Unknown error"}`;
-    }
 }
 
 const ArafCloudMaster = {
@@ -2061,6 +2008,25 @@ let activeChartIsCrypto = false;
 
 const CHART_TF_SECONDS = { "15s": 15, "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400 };
 
+function interpolateMinuteCandlesTo15s(candles) {
+    return candles.flatMap(candle => {
+        const start = Number(candle.open);
+        const close = Number(candle.close);
+        const step = (close - start) / 4;
+        return [0, 1, 2, 3].map(index => {
+            const open = index === 0 ? start : start + step * index;
+            const subClose = index === 3 ? close : start + step * (index + 1);
+            return {
+                time: Math.floor(candle.time) + index * 15,
+                open,
+                high: index === 3 ? Math.max(candle.high, open, subClose) : Math.max(open, subClose),
+                low: index === 3 ? Math.min(candle.low, open, subClose) : Math.min(open, subClose),
+                close: subClose
+            };
+        });
+    }).slice(-120);
+}
+
 function changeChartTimeframe(tf) {
     activeChartTimeframe = tf;
     terminalPreferences.chart_timeframe = tf;
@@ -2166,9 +2132,7 @@ async function initTradingViewChart(symbolName, yahooOverride = "") {
             });
             if (cRes.ok && cRes.data?.success && Array.isArray(cRes.data.candles)) {
                 candles = cRes.data.candles.map(c => ({ time: Math.floor(c.time / 1000), open: c.open, high: c.high, low: c.low, close: c.close }));
-                sourceLabel = activeChartTimeframe === "15s"
-                    ? `${cRes.data.source || "COINDCX"} 1M SOURCE`
-                    : cRes.data.source || "COINDCX CLOSED CANDLES";
+                sourceLabel = cRes.data.source || "CRYPTO CLOSED CANDLES";
             }
         } else {
             const apiTf = activeChartTimeframe === "15s" ? "1m" : activeChartTimeframe;
@@ -2189,25 +2153,17 @@ async function initTradingViewChart(symbolName, yahooOverride = "") {
                 j = r.ok ? r.data : null;
             }
             if (j?.success && Array.isArray(j.candles)) {
-                if (activeChartTimeframe === "15s") {
-                    const subCandles = [];
-                    j.candles.forEach(c => {
-                        const baseSec = Math.floor(c.time / 1000) + 19800;
-                        const spread = (c.close - c.open) / 4;
-                        subCandles.push({ time: baseSec, open: c.open, high: Math.max(c.open, c.open + spread), low: Math.min(c.open, c.open + spread), close: Number((c.open + spread).toFixed(2)) });
-                        subCandles.push({ time: baseSec + 15, open: Number((c.open + spread).toFixed(2)), high: c.high, low: Math.min(c.open + spread, c.low), close: Number(((c.open + c.close) / 2).toFixed(2)) });
-                        subCandles.push({ time: baseSec + 30, open: Number(((c.open + c.close) / 2).toFixed(2)), high: Math.max(c.high, (c.open + c.close) / 2), low: c.low, close: Number((c.close - spread).toFixed(2)) });
-                        subCandles.push({ time: baseSec + 45, open: Number((c.close - spread).toFixed(2)), high: Math.max(c.close, c.high), low: Math.min(c.close - spread, c.low), close: c.close });
-                    });
-                    candles = subCandles.slice(-120);
-                    sourceLabel = "15S LIVE TICKS (INTERPOLATED)";
-                } else {
-                    candles = j.candles.map(c => ({ time: Math.floor(c.time / 1000) + 19800, open: c.open, high: c.high, low: c.low, close: c.close }));
-                    sourceLabel = j.source || "MARKET_FEED";
-                }
+                candles = j.candles.map(c => ({ time: Math.floor(c.time / 1000), open: c.open, high: c.high, low: c.low, close: c.close }));
+                sourceLabel = j.source || "MARKET_FEED";
             }
         }
-    } catch (e) {}
+        if (activeChartTimeframe === "15s" && candles.length) {
+            candles = interpolateMinuteCandlesTo15s(candles);
+            sourceLabel = "15S INTERPOLATED FROM 1M";
+        }
+    } catch (e) {
+        console.warn("[Chart] Historical candle request failed:", e);
+    }
 
     if (badgeEl) badgeEl.textContent = sourceLabel;
     if (!candles.length || !window.LightweightCharts) {
@@ -2505,6 +2461,67 @@ function updateTickerTape(valId, chgId, formattedPrice, change) {
     }
 }
 
+function applyCryptoTickerTick(d, fromWebSocket = false) {
+    const symbol = String(d.symbol || "").toUpperCase();
+    const priceVal = Number(d.price);
+    if (!Number.isFinite(priceVal) || priceVal <= 0) return;
+    const asset = {
+        BTCUSDT: { id: "btcusdt", ticker: "tickerBtc" },
+        ETHUSDT: { id: "ethusdt", ticker: "tickerEth" },
+        PAXGUSDT: { id: "goldmcx", ticker: "tickerGold" }
+    }[symbol];
+    if (!asset) return;
+
+    const priceFormatted = priceVal.toLocaleString("en-US", { style: "currency", currency: "USD" });
+    const percent = Number(d.change_24h_pct || 0);
+    const change = `${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`;
+    const ticker = document.getElementById(asset.ticker);
+    if (ticker) ticker.textContent = `${priceFormatted} (${change})`;
+    if (fromWebSocket) cryptoWsLastTickAt[symbol] = Date.now();
+    ingestNormalizedTick({
+        source: d.source || "FASTAPI_PRICE_FEED",
+        exchange: d.exchange || "COINDCX",
+        marketType: "CRYPTO_SPOT",
+        segment: "CRYPTO_SPOT",
+        last: priceVal,
+        high: Number(d.high_24h || priceVal),
+        low: Number(d.low_24h || priceVal),
+        change,
+        eventTime: Date.parse(d.timestamp) || Date.now(),
+        quality: d.quality || "STALE",
+        assetId: asset.id,
+        symbol
+    });
+}
+
+async function pollLatestCryptoPrices() {
+    const symbols = ["BTCUSDT", "ETHUSDT", "PAXGUSDT"];
+    const now = Date.now();
+    const needsFallback = symbols.some(symbol =>
+        binanceWs?.readyState !== WebSocket.OPEN
+        || !cryptoWsLastTickAt[symbol]
+        || now - cryptoWsLastTickAt[symbol] >= 5000
+    );
+    if (!needsFallback || cryptoFallbackPollBusy) return;
+
+    cryptoFallbackPollBusy = true;
+    try {
+        const response = await fastApiRequest(`/feeds/latest?symbols=${symbols.join(",")}`, { timeoutMs: 4000 });
+        if (!response.ok || !response.data?.success || !response.data?.prices) return;
+        symbols.forEach(symbol => {
+            if (
+                binanceWs?.readyState === WebSocket.OPEN
+                && cryptoWsLastTickAt[symbol]
+                && Date.now() - cryptoWsLastTickAt[symbol] < 5000
+            ) return;
+            const tick = response.data.prices[symbol];
+            if (tick) applyCryptoTickerTick(tick);
+        });
+    } finally {
+        cryptoFallbackPollBusy = false;
+    }
+}
+
 function connectBinanceWs() {
     if (binanceWs && (binanceWs.readyState === WebSocket.OPEN || binanceWs.readyState === WebSocket.CONNECTING)) return;
     try {
@@ -2521,32 +2538,7 @@ function connectBinanceWs() {
                     ? Object.values(msg.data).filter(Boolean)
                     : [msg.data];
                 ticks.forEach(d => {
-                    const symbol = String(d.symbol || "").toUpperCase();
-                    const priceVal = Number(d.price);
-                    if (!Number.isFinite(priceVal) || priceVal <= 0) return;
-                    const asset = {
-                        BTCUSDT: { id: "btcusdt", ticker: "tickerBtc" },
-                        ETHUSDT: { id: "ethusdt", ticker: "tickerEth" },
-                        PAXGUSDT: { id: "goldmcx", ticker: "tickerGold" }
-                    }[symbol];
-                    if (!asset) return;
-                    const priceFormatted = priceVal.toLocaleString("en-US", { style: "currency", currency: "USD" });
-                    const percent = Number(d.change_24h_pct || 0);
-                    const common = {
-                        source: d.source || "FASTAPI_PRICE_FEED",
-                        exchange: d.exchange || "COINDCX",
-                        marketType: "CRYPTO_SPOT",
-                        segment: "CRYPTO_SPOT",
-                        last: priceVal,
-                        high: Number(d.high_24h || priceVal),
-                        low: Number(d.low_24h || priceVal),
-                        change: `${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`,
-                        eventTime: Date.parse(d.timestamp) || Date.now(),
-                        quality: d.quality || "STALE"
-                    };
-                    const ticker = document.getElementById(asset.ticker);
-                    if (ticker) ticker.textContent = priceFormatted;
-                    ingestNormalizedTick({ ...common, assetId: asset.id, symbol });
+                    applyCryptoTickerTick(d, true);
                 });
             } catch (err) {
                 console.warn("[FastAPI Price WS Parse]:", err.message);
@@ -3784,7 +3776,8 @@ const DEEP_ANALYZED_SYMBOLS_SET = new Set();
 let SCANNER_COVERAGE = {
     expectedUniverse: 0, discovered: 0, scanAttempted: 0, baselineScanned: 0,
     eligibleCount: 0, deepAnalyzedCount: 0, skippedCount: 0, failedCount: 0,
-    coverageGap: 0, nseCount: 0, bseCount: 0, cryptoCount: 0, asOf: 0, source: "NONE"
+    coverageGap: 0, nseCount: 0, bseCount: 0, cryptoCount: 0,
+    catalogueSize: 0, catalogueCounts: {}, asOf: 0, source: "NONE"
 };
 let GLOBAL_SEARCH_STATE = { query: "", exchange: "ALL", page: 1, pageSize: 20, totalMatches: 0, totalPages: 1, items: [] };
 
@@ -3993,6 +3986,8 @@ function updateUniverseCoverageDashboard() {
     setTxt("covScanned", `${c.baselineScanned || 0} (NSE:${c.nseCount || 0} BSE:${c.bseCount || 0} CRY:${c.cryptoCount || 0})`);
     setTxt("covDeep", `${c.deepAnalyzedCount || 0} / ${c.eligibleCount || 0}`);
     setTxt("covGapSkip", `${c.coverageGap || 0} / ${c.skippedCount || 0}`);
+    const catalogueCounts = c.catalogueCounts || {};
+    setTxt("covCatalogue", `${c.catalogueSize || 0} instruments (NSE ${catalogueCounts.NSE || 0}, BSE ${catalogueCounts.BSE || 0}, F&O ${(catalogueCounts.NFO || 0) + (catalogueCounts.BFO || 0)}, Crypto ${(catalogueCounts.BINANCE || 0) + (catalogueCounts.COINDCX || 0)})`);
 
     const warnEl = document.getElementById("covWarningBanner");
     if (warnEl) {
@@ -4043,7 +4038,7 @@ async function runFullMarketDiamondScan(isManual = false) {
             }
         });
 
-        let expectedInd = 0, discoveredInd = 0, baselineInd = 0, eligibleInd = 0, skippedInd = 0, failedInd = 0, gapInd = 0, nseCnt = 0, bseCnt = 0, indAsOf = 0, indSource = "NONE";
+        let expectedInd = 0, discoveredInd = 0, baselineInd = 0, eligibleInd = 0, skippedInd = 0, failedInd = 0, gapInd = 0, nseCnt = 0, bseCnt = 0, indAsOf = 0, indSource = "NONE", catalogueSize = 0, catalogueCounts = {};
         const indData = indP1Res.status === "fulfilled" ? indP1Res.value : null;
 
         if (indData?.success && Array.isArray(indData.items)) {
@@ -4056,25 +4051,30 @@ async function runFullMarketDiamondScan(isManual = false) {
             gapInd = Number(indData.coverageGap || 0);
             nseCnt = Number(indData.nseCount || 0);
             bseCnt = Number(indData.bseCount || 0);
+            catalogueSize = Number(indData.catalogueSize || 0);
+            catalogueCounts = indData.catalogueCounts || {};
             indAsOf = Number(indData.asOf || Date.now());
             indSource = indData.source || "TRADINGVIEW_INDIA";
 
             let allIndItems = [...indData.items];
-            const totalPages = Math.min(8, Number(indData.totalPages || 1));
+            const totalPages = Number(indData.totalPages || 1);
             if (totalPages > 1) {
-                const extraCalls = [];
-                for (let p = 2; p <= totalPages; p++) {
-                    extraCalls.push(secureApiCall("deep_scanner", {
-                        method: "GET",
-                        query: `eligibleOnly=1&page=${p}&pageSize=500`
-                    }).then(r => r.ok ? r.data : null).catch(() => null));
-                }
-                const extraRes = await Promise.allSettled(extraCalls);
-                extraRes.forEach(r => {
-                    if (r.status === "fulfilled" && Array.isArray(r.value?.items)) {
-                        allIndItems = allIndItems.concat(r.value.items);
+                for (let startPage = 2; startPage <= totalPages; startPage += 4) {
+                    const extraCalls = [];
+                    const endPage = Math.min(startPage + 3, totalPages);
+                    for (let p = startPage; p <= endPage; p++) {
+                        extraCalls.push(secureApiCall("deep_scanner", {
+                            method: "GET",
+                            query: `eligibleOnly=1&page=${p}&pageSize=500`
+                        }).then(r => r.ok ? r.data : null).catch(() => null));
                     }
-                });
+                    const extraRes = await Promise.allSettled(extraCalls);
+                    extraRes.forEach(r => {
+                        if (r.status === "fulfilled" && Array.isArray(r.value?.items)) {
+                            allIndItems = allIndItems.concat(r.value.items);
+                        }
+                    });
+                }
             }
 
             allIndItems.forEach(it => {
@@ -4106,10 +4106,11 @@ async function runFullMarketDiamondScan(isManual = false) {
             });
         }
 
-        let cryptoEligibleCount = 0;
+        let cryptoEligibleCount = 0, cryptoScannedCount = 0;
         const useCoinDcxCrypto = SESSION_VAULT.coindcxLinked && Array.isArray(window.LAST_COINDCX_ALL_USDT) && window.LAST_COINDCX_ALL_USDT.length > 0;
         if (useCoinDcxCrypto) {
             cryptoEligibleCount = window.LAST_COINDCX_ALL_USDT.length;
+            cryptoScannedCount = cryptoEligibleCount;
             window.LAST_COINDCX_ALL_USDT.forEach(t => {
                 const sym = t.orderKey;
                 const fullSym = `COINDCX:${sym}`;
@@ -4133,6 +4134,9 @@ async function runFullMarketDiamondScan(isManual = false) {
         } else {
             const binData = binRes.status === "fulfilled" ? binRes.value : null;
             if (Array.isArray(binData)) {
+                cryptoScannedCount = binData.filter(t =>
+                    t.symbol && Number(t.lastPrice || 0) > 0
+                ).length;
                 const usdtPairs = binData.filter(t =>
                     t.symbol && t.symbol.endsWith("USDT") &&
                     !/UPUSDT$|DOWNUSDT$|BEARUSDT$|BULLUSDT$|USDCUSDT$|FDUSDUSDT$|TUSDUSDT$/.test(t.symbol) &&
@@ -4238,10 +4242,10 @@ async function runFullMarketDiamondScan(isManual = false) {
 
         DYNAMIC_SCAN_CACHE = universeItems;
         SCANNER_COVERAGE = {
-            expectedUniverse: expectedInd + cryptoEligibleCount,
-            discovered: discoveredInd + cryptoEligibleCount,
-            scanAttempted: baselineInd + cryptoEligibleCount,
-            baselineScanned: baselineInd + cryptoEligibleCount,
+            expectedUniverse: expectedInd + cryptoScannedCount,
+            discovered: discoveredInd + cryptoScannedCount,
+            scanAttempted: baselineInd + cryptoScannedCount,
+            baselineScanned: baselineInd + cryptoScannedCount,
             eligibleCount: eligibleInd + cryptoEligibleCount,
             deepAnalyzedCount: DEEP_ANALYZED_SYMBOLS_SET.size,
             skippedCount: skippedInd,
@@ -4249,7 +4253,9 @@ async function runFullMarketDiamondScan(isManual = false) {
             coverageGap: gapInd,
             nseCount: nseCnt,
             bseCount: bseCnt,
-            cryptoCount: cryptoEligibleCount,
+            cryptoCount: cryptoScannedCount,
+            catalogueSize,
+            catalogueCounts,
             asOf: indAsOf || Date.now(),
             source: indSource
         };
@@ -5354,44 +5360,17 @@ async function dispatchLiveBrokerTrade(side, overrideSymbol = null, overrideQty 
        const arrivalPrice = asset?.priceNum || asset?.price || 0;
         const clientOrderId = `ORD_${Date.now()}_${crypto.getRandomValues(new Uint32Array(1))[0]}`;
 
-        if (opType === "ENTRY") {
-            const response = await fastApiRequest("/automation/opportunities");
-            const opportunity = response.ok
-                ? (response.data?.opportunities || []).find(item =>
-                    item.orderKey === rawSymbol &&
-                    item.side === side &&
-                    item.executionEligible === true &&
-                    Number(item.fusionScore) >= 90
-                )
-                : null;
-            if (!opportunity) {
-                if (statusBox) statusBox.textContent = "Blocked: no unexpired server-validated 90+ opportunity for this instrument and direction.";
-                return;
-            }
-            if (!confirm(`[SERVER-VALIDATED PAPER TRADE]\n${opportunity.symbol} ${opportunity.side} • Qty ${opportunity.quantity}\nEntry ${opportunity.entry} • SL ${opportunity.sl} • TP ${opportunity.target} • R:R ${opportunity.rrRatio}\nProceed?`)) return;
-            const claimed = await fastApiRequest(`/automation/opportunities/${encodeURIComponent(opportunity.id)}/claim`, {
-                method: "POST",
-                body: {}
-            });
-            if (!claimed.ok || !claimed.data?.success) {
-                const detail = claimed.data?.detail;
-                if (statusBox) statusBox.textContent = typeof detail === "string" ? detail : (detail?.code || "Server opportunity could not be claimed.");
-                return;
-            }
-            const order = claimed.data.order;
-            if (order?.risk) applyRiskStateToUi(order.risk);
-            recordAndSyncTradeLog(
-                rawSymbol,
-                side,
-                opportunity.quantity,
-                canonical.broker,
-                order?.state || "PAPER_FILLED",
-                order?.client_order_id || opportunity.id
-            );
-            if (statusBox) statusBox.textContent = `${order?.state || "PAPER_FILLED"} (PAPER) • Server size ${opportunity.quantity} • R:R ${opportunity.rrRatio}`;
+        const stopLoss = opType === "ENTRY" ? Number(orderContext?.slPrice) : null;
+        const riskDistance = opType === "ENTRY" ? Math.abs(arrivalPrice - stopLoss) : 0;
+        const takeProfit = opType !== "ENTRY"
+            ? null
+            : side === "BUY"
+                ? arrivalPrice + 4 * riskDistance
+                : arrivalPrice - 4 * riskDistance;
+        if (opType === "ENTRY" && (!Number.isFinite(takeProfit) || takeProfit <= 0)) {
+            if (statusBox) statusBox.textContent = "Invalid entry, stop-loss, or paper target.";
             return;
         }
-
         const res = await fastApiRequest("/orders/place", {
             method: "POST",
             body: {
@@ -5402,8 +5381,11 @@ async function dispatchLiveBrokerTrade(side, overrideSymbol = null, overrideQty 
                 operation: opType,
                 mode,
                 entry_price: opType === "ENTRY" ? arrivalPrice : null,
-                stop_loss: opType === "ENTRY" && orderContext?.slPrice ? Number(orderContext.slPrice) : null,
-                take_profit: null,
+                stop_loss: stopLoss,
+                take_profit: takeProfit,
+                broker_token: canonical.broker === "SHOONYA" && /^\d{1,20}$/.test(String(canonical.token || ""))
+                    ? String(canonical.token)
+                    : null,
                 client_order_id: clientOrderId
             }
         });
@@ -5584,19 +5566,23 @@ async function clearCustomRelayUrlFromCloud() {
 }
 
 function updateBrokerConnectionDots(shoonyaLive, shoonyaLinked, coindcxLive, coindcxLinked) {
+    const shoonyaConnected = shoonyaLive === true;
+    const coindcxConnected = coindcxLive === true;
+    SESSION_VAULT.shoonyaLive = shoonyaConnected;
+    SESSION_VAULT.coindcxLive = coindcxConnected;
     const sLiveDot = document.getElementById("shoonyaLiveDot");
     const sLiveText = document.getElementById("shoonyaLiveText");
     const cLiveDot = document.getElementById("coindcxLiveDot");
     const cLiveText = document.getElementById("coindcxLiveText");
-    if (sLiveDot) sLiveDot.className = shoonyaLive ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
+    if (sLiveDot) sLiveDot.className = shoonyaConnected ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
     if (sLiveText) {
-        sLiveText.textContent = "LIVE";
-        sLiveText.className = shoonyaLive ? "text-[8px] text-[#00d09c] font-mono" : "text-[8px] text-[#eb5b3c] font-mono";
+        sLiveText.textContent = shoonyaConnected ? "CONNECTED" : "NOT_CONNECTED";
+        sLiveText.className = shoonyaConnected ? "text-[8px] text-[#00d09c] font-mono animate-pulse" : "text-[8px] text-[#eb5b3c] font-mono";
     }
-    if (cLiveDot) cLiveDot.className = coindcxLive ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
+    if (cLiveDot) cLiveDot.className = coindcxConnected ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
     if (cLiveText) {
-        cLiveText.textContent = "LIVE";
-        cLiveText.className = coindcxLive ? "text-[8px] text-[#00d09c] font-mono" : "text-[8px] text-[#eb5b3c] font-mono";
+        cLiveText.textContent = coindcxConnected ? "CONNECTED" : "NOT_CONNECTED";
+        cLiveText.className = coindcxConnected ? "text-[8px] text-[#00d09c] font-mono animate-pulse" : "text-[8px] text-[#eb5b3c] font-mono";
     }
 
     const sDot = document.getElementById("shoonyaStatusDot");
@@ -5607,15 +5593,11 @@ function updateBrokerConnectionDots(shoonyaLive, shoonyaLinked, coindcxLive, coi
     const cBanUnlink = document.getElementById("bannerCoindcxUnlinkBtn");
 
     if (sDot && sTxt) {
-        sDot.className = shoonyaLive ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
-        if (shoonyaLive) {
-            sTxt.textContent = "LIVE";
-            sTxt.className = "text-[#00d09c] font-black";
+        sDot.className = shoonyaConnected ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
+        if (shoonyaConnected) {
+            sTxt.textContent = "CONNECTED";
+            sTxt.className = "text-[#00d09c] font-black animate-pulse";
             sTxt.onclick = null;
-        } else if (shoonyaLinked) {
-            sTxt.textContent = "Connecting...";
-            sTxt.className = "cursor-pointer text-[#eb5b3c] font-black";
-            sTxt.onclick = () => switchTab("Settings");
         } else {
             sTxt.textContent = "NOT_CONNECTED";
             sTxt.className = "cursor-pointer text-[#eb5b3c] underline decoration-dotted font-bold";
@@ -5625,15 +5607,11 @@ function updateBrokerConnectionDots(shoonyaLive, shoonyaLinked, coindcxLive, coi
     if (sBanUnlink) sBanUnlink.classList.toggle("hidden", !shoonyaLinked);
 
     if (cDot && cTxt) {
-        cDot.className = coindcxLive ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
-        if (coindcxLive) {
-            cTxt.textContent = "LIVE";
-            cTxt.className = "text-[#00d09c] font-black";
+        cDot.className = coindcxConnected ? "status-dot-green-1s shrink-0" : "status-dot-red-1s shrink-0";
+        if (coindcxConnected) {
+            cTxt.textContent = "CONNECTED";
+            cTxt.className = "text-[#00d09c] font-black animate-pulse";
             cTxt.onclick = null;
-        } else if (coindcxLinked) {
-            cTxt.textContent = "Connecting...";
-            cTxt.className = "cursor-pointer text-[#eb5b3c] font-black";
-            cTxt.onclick = () => switchTab("Settings");
         } else {
             cTxt.textContent = "NOT_CONNECTED";
             cTxt.className = "cursor-pointer text-[#eb5b3c] underline decoration-dotted font-bold";
@@ -5661,6 +5639,7 @@ async function autoConnectShoonyaBroker() {
 
         if (res.ok && res.data?.success) {
             SESSION_VAULT.shoonyaLinked = true;
+            SESSION_VAULT.shoonyaLive = true;
             ["settingShoonyaPassword", "settingShoonyaTotp", "settingShoonyaApiKey"].forEach(id => {
                 const el = document.getElementById(id);
                 if (el) el.value = "";
@@ -5688,9 +5667,14 @@ async function refreshBrokerVaultStatus() {
         const vaults = Array.isArray(res.data.vaults) ? res.data.vaults : [];
         SESSION_VAULT.shoonyaLinked = vaults.some(vault => vault.broker === "SHOONYA" && vault.linked === true);
         SESSION_VAULT.coindcxLinked = vaults.some(vault => vault.broker === "COINDCX" && vault.linked === true);
+        SESSION_VAULT.shoonyaLive = false;
+        SESSION_VAULT.coindcxLive = false;
         updateVaultStatusBadges();
         updateBrokerConnectionDots(false, SESSION_VAULT.shoonyaLinked, false, SESSION_VAULT.coindcxLinked);
     } else {
+        SESSION_VAULT.shoonyaLive = false;
+        SESSION_VAULT.coindcxLive = false;
+        updateVaultStatusBadges();
         document.getElementById("btnShoonyaUnlink")?.classList.remove("hidden");
         document.getElementById("btnCoindcxUnlink")?.classList.remove("hidden");
     }
@@ -5703,17 +5687,21 @@ function updateVaultStatusBadges() {
     const cUnlink = document.getElementById("btnCoindcxUnlink");
 
     if (sB) {
-        sB.textContent = SESSION_VAULT.shoonyaLinked ? "LINKED (AES-GCM)" : "NOT_CONNECTED";
-        sB.className = SESSION_VAULT.shoonyaLinked
-            ? "text-[8px] bg-[#00d09c]/20 text-[#059669] px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30"
+        sB.innerHTML = SESSION_VAULT.shoonyaLive
+            ? '<span class="inline-block w-1.5 h-1.5 rounded-full bg-[#00d09c] animate-pulse mr-1"></span>CONNECTED'
+            : "NOT_CONNECTED";
+        sB.className = SESSION_VAULT.shoonyaLive
+            ? "text-[8px] bg-[#00d09c] text-slate-950 px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30 animate-pulse"
             : "text-[8px] bg-[#eb5b3c]/10 text-[#eb5b3c] px-1.5 py-0.2 rounded font-mono font-bold border border-[#eb5b3c]/30";
     }
     if (sUnlink) sUnlink.classList.toggle("hidden", !SESSION_VAULT.shoonyaLinked);
 
     if (cB) {
-        cB.textContent = SESSION_VAULT.coindcxLinked ? "LINKED (AES-GCM)" : "NOT_CONNECTED";
-        cB.className = SESSION_VAULT.coindcxLinked
-            ? "text-[8px] bg-amber-500/20 text-amber-600 px-1.5 py-0.2 rounded font-mono font-bold border border-amber-500/30"
+        cB.innerHTML = SESSION_VAULT.coindcxLive
+            ? '<span class="inline-block w-1.5 h-1.5 rounded-full bg-[#00d09c] animate-pulse mr-1"></span>CONNECTED'
+            : "NOT_CONNECTED";
+        cB.className = SESSION_VAULT.coindcxLive
+            ? "text-[8px] bg-[#00d09c] text-slate-950 px-1.5 py-0.2 rounded font-mono font-bold border border-[#00d09c]/30 animate-pulse"
             : "text-[8px] bg-[#eb5b3c]/10 text-[#eb5b3c] px-1.5 py-0.2 rounded font-mono font-bold border border-[#eb5b3c]/30";
     }
     if (cUnlink) cUnlink.classList.toggle("hidden", !SESSION_VAULT.coindcxLinked);
@@ -5722,6 +5710,12 @@ function updateVaultStatusBadges() {
     applySettingsCredentialLock("coindcx", SESSION_VAULT.coindcxLinked);
     applySettingsCredentialLock("relay", false);
 
+    updateBrokerConnectionDots(
+        SESSION_VAULT.shoonyaLive,
+        SESSION_VAULT.shoonyaLinked,
+        SESSION_VAULT.coindcxLive,
+        SESSION_VAULT.coindcxLinked,
+    );
     handleOrderSymbolChange();
 }
 
@@ -5736,6 +5730,7 @@ async function unlinkBrokerVault(brokerName) {
     if (res.ok && res.data?.success) {
         if (brokerName === "SHOONYA") {
             SESSION_VAULT.shoonyaLinked = false;
+            SESSION_VAULT.shoonyaLive = false;
             SESSION_VAULT.shoonyaLiveBalance = "₹0.00";
             SESSION_VAULT.shoonyaHoldingsList = [];
             ["settingShoonyaUid", "settingShoonyaVendor", "settingShoonyaPassword", "settingShoonyaTotp", "settingShoonyaApiKey", "settingShoonyaToken"].forEach(id => {
@@ -5749,6 +5744,7 @@ async function unlinkBrokerVault(brokerName) {
         }
         if (brokerName === "COINDCX") {
             SESSION_VAULT.coindcxLinked = false;
+            SESSION_VAULT.coindcxLive = false;
             SESSION_VAULT.coindcxUsdtNum = 0;
             SESSION_VAULT.coindcxLiveBalance = "0.00 USDT";
             SESSION_VAULT.coindcxHoldingsList = [];
@@ -5840,7 +5836,12 @@ async function syncRealBrokerBalances() {
     const elDcxBadge = document.getElementById("coindcxWalletStatusBadge");
 
     const res = await secureApiCall("broker_balances", { method: "GET" });
-    if (!res.ok || !res.data?.success) return;
+    if (!res.ok || !res.data?.success) {
+        SESSION_VAULT.shoonyaLive = false;
+        SESSION_VAULT.coindcxLive = false;
+        updateVaultStatusBadges();
+        return;
+    }
 
     const s = res.data.shoonya;
     const c = res.data.coindcx;
@@ -5849,7 +5850,9 @@ async function syncRealBrokerBalances() {
 
     SESSION_VAULT.shoonyaLinked = !!s?.linked;
     SESSION_VAULT.coindcxLinked = !!c?.linked;
-    updateBrokerConnectionDots(sLive, SESSION_VAULT.shoonyaLinked, cLive, SESSION_VAULT.coindcxLinked);
+    SESSION_VAULT.shoonyaLive = sLive;
+    SESSION_VAULT.coindcxLive = cLive;
+    updateVaultStatusBadges();
 
     if (sLive) {
         SESSION_VAULT.shoonyaLiveBalance = `₹${Number(s.cash || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
@@ -6418,6 +6421,11 @@ async function setNewsDigestLanguage(langCode) {
 
     const tl = shortMap[langCode] || "en";
     if (tl !== "en" && allFetchedNewsItems.length > 0) {
+        allFetchedNewsItems.forEach(item => {
+            delete item.translatedTitle;
+            delete item.translatedSummary;
+            delete item.translatedDescription;
+        });
         const res = await secureApiCall("translate_text", {
             method: "POST",
             jsonBody: {
@@ -6428,14 +6436,28 @@ async function setNewsDigestLanguage(langCode) {
         });
         if (res.ok && Array.isArray(res.data?.items)) {
             res.data.items.forEach((item, idx) => {
-                const translated = item[`title_${tl}`];
-                if (allFetchedNewsItems[idx] && typeof translated === "string") {
-                    allFetchedNewsItems[idx].translatedTitle = translated;
+                const sourceItem = allFetchedNewsItems[idx];
+                if (!sourceItem) return;
+                const translatedTitle = item[`title_${tl}`];
+                const translatedSummary = item[`summary_${tl}`];
+                const translatedDescription = item[`description_${tl}`];
+                if (typeof translatedTitle === "string" && translatedTitle.trim()) {
+                    sourceItem.translatedTitle = translatedTitle;
+                }
+                if (typeof translatedSummary === "string" && translatedSummary.trim()) {
+                    sourceItem.translatedSummary = translatedSummary;
+                }
+                if (typeof translatedDescription === "string" && translatedDescription.trim()) {
+                    sourceItem.translatedDescription = translatedDescription;
                 }
             });
         }
     } else {
-        allFetchedNewsItems.forEach(i => { delete i.translatedTitle; });
+        allFetchedNewsItems.forEach(i => {
+            delete i.translatedTitle;
+            delete i.translatedSummary;
+            delete i.translatedDescription;
+        });
     }
     renderFilteredNews();
 }
@@ -6479,9 +6501,29 @@ function renderFilteredNews() {
         return isNewsRelatedToAsset(n.title, asset);
     });
     if (activeNewsTab !== "geopolitical" && filtered.length === 0) {
-        badgeEl.textContent = "No stock-specific news available";
-        listEl.innerHTML = `<div class="groww-card p-4 text-center text-slate-500 font-mono text-[10px]">No verified recent news matches ${sanitizeCleanText(asset.name || asset.orderKey)}.</div>`;
-        return;
+        const indiaCatalystTerms = [
+            "india", "indian", "nifty", "sensex", "banknifty", "bank nifty",
+            "nse", "bse", "rbi", "rupee", "fii", "dii", "indian market"
+        ];
+        filtered = allFetchedNewsItems
+            .filter(item => {
+                const parsedTime = item.pubDate ? Date.parse(item.pubDate) : NaN;
+                if (Number.isFinite(parsedTime) && parsedTime < Date.now() - 72 * 60 * 60 * 1000) return false;
+                const content = `${item.title || ""} ${item.summary || ""} ${item.description || ""}`.toLowerCase();
+                return indiaCatalystTerms.some(term => content.includes(term));
+            })
+            .sort((a, b) => {
+                const priority = item => item.priority === "HIGH" ? 2 : item.priority === "MEDIUM" ? 1 : 0;
+                const priorityDiff = priority(b) - priority(a);
+                if (priorityDiff) return priorityDiff;
+                return (Date.parse(b.pubDate || "") || 0) - (Date.parse(a.pubDate || "") || 0);
+            })
+            .slice(0, 12);
+        if (!filtered.length) {
+            if (badgeEl) badgeEl.textContent = "No stock-specific news available";
+            listEl.innerHTML = `<div class="groww-card p-4 text-center text-slate-500 font-mono text-[10px]">No verified recent news matches ${sanitizeCleanText(asset.name || asset.orderKey)}.</div>`;
+            return;
+        }
     }
 
     if (badgeEl) badgeEl.textContent = `Showing ${filtered.length} Catalyst Headlines`;
@@ -6521,9 +6563,14 @@ function renderFilteredNews() {
 
         const titleP = document.createElement("p");
         titleP.className = "text-[11px] font-bold text-slate-900 leading-snug";
-        const summary = n.summary || n.title;
-        const impactTag = n.eventCategory && n.eventCategory !== "MARKET" ? `<span class="inline-block text-[8px] rounded bg-slate-100/20 text-slate-400 px-1 py-0.5 margin-x-1">📊 ${n.eventCategory}</span>` : "";
-        titleP.innerHTML = `${impactTag}${summary}`;
+        const summary = n.translatedSummary || n.summary || n.translatedTitle || n.title;
+        if (n.eventCategory && n.eventCategory !== "MARKET") {
+            const impactTag = document.createElement("span");
+            impactTag.className = "inline-block text-[8px] rounded bg-slate-100 text-slate-500 px-1 py-0.5 mr-1";
+            impactTag.textContent = `📊 ${n.eventCategory}`;
+            titleP.appendChild(impactTag);
+        }
+        titleP.appendChild(document.createTextNode(summary));
 
         const hint = document.createElement("span");
         hint.className = "inline-block text-[9px] text-[#059669] font-mono font-bold";
@@ -6569,8 +6616,16 @@ async function openNewsReaderModal(newsItem) {
         });
     } else {
         activeNewsModalTitle = newsItem.translatedTitle || newsItem.title;
-        activeNewsModalFullText = activeNewsModalTitle;
-        bodyEl.innerHTML = `<p class="text-slate-700">${sanitizeCleanText(activeNewsModalFullText)}</p>`;
+        activeNewsModalFullText = newsItem.translatedSummary
+            || newsItem.summary
+            || newsItem.translatedDescription
+            || newsItem.description
+            || activeNewsModalTitle;
+        bodyEl.textContent = "";
+        const paragraph = document.createElement("p");
+        paragraph.className = "text-slate-700";
+        paragraph.textContent = activeNewsModalFullText;
+        bodyEl.appendChild(paragraph);
     }
 }
 
@@ -6767,7 +6822,8 @@ async function runBackendAutomationScan() {
 }
 
 async function toggleMarketAutoTrade(market, enableBool) {
-    if (!checkProAccess()) return;
+    const masterSession = Boolean(sessionStorage.getItem(MASTER_SESSION_KEY));
+    if (!masterSession && !checkProAccess()) return;
     if (!["CRYPTO", "INDIA"].includes(market)) return;
     if (enableBool && (
         !serverRiskStateLoaded
@@ -6939,9 +6995,18 @@ async function fetchRealIpoNews() {
 
         const titleP = document.createElement("p");
         titleP.className = "text-[10.5px] font-bold text-slate-900 leading-snug";
-        titleP.textContent = item.translatedTitle || item.title;
+        const translatedTitle = item[`title_${activeIpoNewsLang}`];
+        titleP.textContent = translatedTitle || item.title;
 
-        row.append(top, titleP);
+        const summaryP = document.createElement("p");
+        summaryP.className = "text-[9.5px] text-slate-600 leading-relaxed";
+        summaryP.textContent = item[`summary_${activeIpoNewsLang}`]
+            || item[`description_${activeIpoNewsLang}`]
+            || item.summary
+            || item.description
+            || "";
+
+        row.append(top, titleP, summaryP);
         box.appendChild(row);
     });
 }
@@ -6989,6 +7054,7 @@ function bootArafTerminal() {
         syncLiveUsdInrRate();
         syncCoinDcxOrBinanceFeed();
         fetchMasterOrPublicIndianFeed();
+        pollLatestCryptoPrices();
         MASTER_ASSETS.forEach(a => loadRealHistoricalCandles(a.id));
         setTimeout(() => runFullMarketDiamondScan(false), 1800);
         setInterval(() => { if (!document.hidden) runFullMarketDiamondScan(false); }, 45000);
@@ -7002,6 +7068,7 @@ function bootArafTerminal() {
         if (marketPollIntervalId) clearInterval(marketPollIntervalId);
         marketPollIntervalId = setInterval(() => {
             fetchMasterOrPublicIndianFeed();
+            pollLatestCryptoPrices();
             if (SESSION_VAULT.coindcxLinked) syncCoinDcxOrBinanceFeed();
         }, 5000);
 

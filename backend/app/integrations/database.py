@@ -301,7 +301,9 @@ class DatabaseHub:
         existing = await self.get_app_user(subject) if self.enabled else None
         values.setdefault(
             "id",
-            str(uuid.uuid5(uuid.NAMESPACE_URL, f"app-user:{subject}")),
+            existing.id
+            if existing
+            else str(uuid.uuid5(uuid.NAMESPACE_URL, f"app-user:{subject}")),
         )
         for field_name in (
             "email",
@@ -419,9 +421,10 @@ class DatabaseHub:
         from ..models import BrokerVault
         import uuid
         vault_id = f"{user_id}:{broker}"
+        owner = await self.get_app_user(user_id) if self.enabled else None
         values = {
             "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"broker-vault:{vault_id}")),
-            "user_id": user_id,
+            "user_id": owner.id if owner else user_id,
             "broker": broker,
             "encrypted_payload": encrypted_payload,
             "status": "active",

@@ -46,12 +46,17 @@ from .services.telegram_payments import telegram_callback_worker
 from .services.telegram_bot import get_telegram_bot_service, _telegram_bot_service
 from .services.automation import OpportunityHub
 from .services.price_feeds import get_price_feed_manager
-from .services.scheduler import is_india_market_open, seconds_until_shoonya_login
+from .services.scheduler import (
+    get_india_market_status,
+    is_india_market_open,
+    seconds_until_shoonya_login,
+)
 from .services.scanner import UniverseScanner
 from .services.master_auditors import evaluate_market_masters, reversal_exit_verdict
 from .services.risk_persistence import load_risk_state, persist_risk_state
 from .services.intraday_exit import _intraday_exit_worker
 from .services.paper_lifecycle import advance_paper_position
+from .services.options import INDEX_SPOT_INSTRUMENTS
 from .brokers.coindcx import CoinDCXAdapter
 from .brokers.shoonya import ShoonyaAdapter
 
@@ -353,6 +358,154 @@ async def _automation_scan_worker(app: FastAPI) -> None:
         await asyncio.sleep(get_settings().background_scan_interval_seconds)
 
 
+MASTER_STATUS_MARKETS = {
+    "INDIA": ("araf", "auto_indian", "manual_mother"),
+    "CRYPTO": ("aahil", "auto_crypto", "manual_father"),
+}
+
+
+def _update_master_market_statuses(
+    app: FastAPI,
+    market: str,
+    *,
+    status: str,
+    state: str,
+    updated_at: str,
+    evaluation: dict | None = None,
+    symbol: str | None = None,
+    detail: str | None = None,
+) -> None:
+    auditor_names = {
+        "araf": "Araf",
+        "aahil": "Aahil",
+        "auto_indian": "Auto Indian",
+        "auto_crypto": "Auto Crypto",
+        "manual_mother": "Manual Mother",
+        "manual_father": "Manual Father",
+    }
+    auditors = (evaluation or {}).get("auditors") or {}
+    statuses = getattr(app.state, "market_master_statuses", {})
+    for status_key in MASTER_STATUS_MARKETS[market]:
+        verdict = auditors.get(auditor_names[status_key], {})
+        statuses[status_key] = {
+            "status": status,
+            "state": state,
+            "eligible": verdict.get("eligible") is True,
+            "score": verdict.get("confluence_pct"),
+            "direction": verdict.get("direction"),
+            "market": market,
+            "symbol": symbol,
+            "detail": detail,
+            "updated_at": updated_at,
+            "last_scan_at": updated_at,
+        }
+    app.state.market_master_statuses = statuses
+
+
+async def _scan_master_market(app: FastAPI, market: str) -> None:
+    scanner = app.state.universe_scanner
+    timestamp = datetime.now(timezone.utc).isoformat()
+    try:
+        if market == "CRYPTO":
+            universe = await asyncio.wait_for(scanner.scan_crypto(20), timeout=20)
+            candidates = [item for item in universe if item.get("eligible", True)]
+            if not candidates:
+                raise RuntimeError("Crypto scanner returned no eligible markets")
+            candidate = next(
+                (item for item in candidates if item.get("symbol") == "BTCUSDT"),
+                candidates[0],
+            )
+            symbol = str(candidate["symbol"])
+            candles = await asyncio.wait_for(
+                scanner.get_crypto_closed_candles(symbol, interval="5m", limit=120),
+                timeout=20,
+            )
+        else:
+            market_status = get_india_market_status()
+            if not market_status["is_open"]:
+                _update_master_market_statuses(
+                    app,
+                    market,
+                    status="STANDBY",
+                    state="MARKET_CLOSED",
+                    updated_at=timestamp,
+                    detail="Indian market is closed",
+                )
+                return
+            universe = await asyncio.wait_for(
+                scanner.scan_india_tradingview(500),
+                timeout=20,
+            )
+            if not universe:
+                raise RuntimeError("Indian scanner returned no instruments")
+            settings = get_settings()
+            if not all((
+                settings.shoonya_api_key,
+                settings.shoonya_user_id,
+                settings.shoonya_password,
+                settings.shoonya_totp_secret,
+            )):
+                raise RuntimeError("Shoonya market-data credentials are not configured")
+            shoonya = ShoonyaAdapter(redis=getattr(app.state, "redis", None))
+            await asyncio.wait_for(shoonya.login(), timeout=20)
+            token, exchange = INDEX_SPOT_INSTRUMENTS["NIFTY"]
+            symbol = "NIFTY"
+            candles = await asyncio.wait_for(
+                shoonya.get_historical_candles(
+                    exchange,
+                    token,
+                    interval="5m",
+                    limit=120,
+                ),
+                timeout=20,
+            )
+
+        evaluation = evaluate_market_masters(market, candles)
+        _update_master_market_statuses(
+            app,
+            market,
+            status="ACTIVE",
+            state="LIVE",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            evaluation=evaluation,
+            symbol=symbol,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Background %s master scan did not complete: %s",
+            market,
+            type(exc).__name__,
+        )
+        _update_master_market_statuses(
+            app,
+            market,
+            status="DEGRADED",
+            state="FEED_LAG",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            detail=f"Live scan unavailable ({type(exc).__name__})",
+        )
+
+
+async def _universe_master_scan_worker(app: FastAPI) -> None:
+    while True:
+        try:
+            await _run_master_scan_cycle(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background universe master scan cycle failed")
+        await asyncio.sleep(get_settings().background_scan_interval_seconds)
+
+
+async def _run_master_scan_cycle(app: FastAPI) -> None:
+    await asyncio.gather(
+        _scan_master_market(app, "CRYPTO"),
+        _scan_master_market(app, "INDIA"),
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.redis = RedisCache()
@@ -367,6 +520,15 @@ async def lifespan(app: FastAPI):
     app.state.master_auditor_cache = {}
     app.state.master_auditor_verdicts = {}
     app.state.market_master_statuses = {}
+    startup_timestamp = datetime.now(timezone.utc).isoformat()
+    for market in MASTER_STATUS_MARKETS:
+        _update_master_market_statuses(
+            app,
+            market,
+            status="SCANNING",
+            state="STARTING",
+            updated_at=startup_timestamp,
+        )
     app.state.universe_scanner = UniverseScanner()
     app.state.paper_lifecycle_ready = False
     app.state.news_engine = NewsEngine(
@@ -414,6 +576,7 @@ async def lifespan(app: FastAPI):
         and app.state.database.enabled
         else None
     )
+    universe_master_scan_task = asyncio.create_task(_universe_master_scan_worker(app))
     shoonya_login_task = (
         asyncio.create_task(_shoonya_login_worker(app))
         if get_settings().shoonya_daily_login_enabled
@@ -454,7 +617,14 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        for task in (shoonya_login_task, coindcx_watchdog_task, automation_task, telegram_task, intraday_exit_task):
+        for task in (
+            shoonya_login_task,
+            coindcx_watchdog_task,
+            automation_task,
+            universe_master_scan_task,
+            telegram_task,
+            intraday_exit_task,
+        ):
             if task:
                 task.cancel()
                 try:

@@ -11,7 +11,7 @@ from urllib.parse import quote_plus
 import xml.etree.ElementTree as ET
 
 import httpx
-from fastapi import APIRouter, Request, Query
+from fastapi import APIRouter, HTTPException, Request, Query
 
 from ..config import get_settings
 
@@ -245,6 +245,7 @@ def _parse_rss_items(payload: bytes, source: str, filter_ipo: bool) -> list[dict
             "title": title,
             "link": link,
             "description": description,
+            "summary": description,
             "pubDate": fields.get("pubdate") or fields.get("published"),
             "verifiedSource": source,
             "newsSource": source,
@@ -695,12 +696,38 @@ async def ipo_subscription(request: Request) -> dict:
 @router.get("/news", response_model=dict)
 async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
     """Fetch IPO news feed in specified language."""
+    language = tl.strip().lower()
+    if language not in {"en", "bn", "hi", "gu", "mr", "ta"}:
+        raise HTTPException(status_code=422, detail="Unsupported IPO news language")
     service = get_ipo_service(request)
-    items = await service.fetch_ipo_news(tl)
+    items = await service.fetch_ipo_news("en")
+    engine = getattr(request.app.state, "news_engine", None)
+    translated_count = 0
+    if language != "en" and engine and engine.settings.gemini_api_key:
+        semaphore = asyncio.Semaphore(4)
+
+        async def translate_item(item: dict) -> int:
+            count = 0
+            for field in ("title", "summary"):
+                text = str(item.get(field) or item.get("description") or "").strip()
+                if not text:
+                    continue
+                async with semaphore:
+                    translated = await engine._gemini_translate_async(text, language)
+                if translated and translated != text:
+                    item[f"{field}_{language}"] = translated
+                    if field == "summary":
+                        item[f"description_{language}"] = translated
+                    count += 1
+            return count
+
+        translated_count = sum(await asyncio.gather(
+            *(translate_item(item) for item in items[:15])
+        ))
     return {
         "success": True,
         "items": items,
-        "serverTranslated": False,
+        "serverTranslated": language == "en" or translated_count > 0,
         "timestamp": datetime.now().isoformat(),
     }
 

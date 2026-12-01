@@ -1,3 +1,9 @@
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.app.routers import ipo
 from backend.app.routers.ipo import (
     IPODataService,
     _parse_chittorgarh_ipo_html,
@@ -92,4 +98,40 @@ def test_ipo_rss_parser_filters_unrelated_economic_times_stories():
 
     assert len(rows) == 1
     assert rows[0]["title"] == "India IPO allotment opens today"
+    assert rows[0]["summary"] == "Investors check the allotment status."
     assert rows[0]["verifiedSource"] == "Economic Times"
+
+
+def test_ipo_news_route_translates_title_and_full_summary(monkeypatch):
+    class FakeIpoService:
+        async def fetch_ipo_news(self, lang):
+            assert lang == "en"
+            return [{
+                "title": "India IPO opens",
+                "description": "Investors can apply for shares through Friday.",
+                "summary": "Investors can apply for shares through Friday.",
+                "link": "https://example.com/ipo",
+            }]
+
+    class FakeNewsEngine:
+        settings = SimpleNamespace(gemini_api_key="test-key")
+
+        async def _gemini_translate_async(self, text, target_lang):
+            assert target_lang == "bn"
+            return f"বাংলা: {text}"
+
+    app = FastAPI()
+    app.include_router(ipo.router)
+    app.state.news_engine = FakeNewsEngine()
+    monkeypatch.setattr(ipo, "get_ipo_service", lambda request: FakeIpoService())
+
+    response = TestClient(app).get("/ipo/news?tl=bn")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["serverTranslated"] is True
+    assert result["items"][0]["title_bn"] == "বাংলা: India IPO opens"
+    assert result["items"][0]["summary_bn"] == (
+        "বাংলা: Investors can apply for shares through Friday."
+    )
+    assert result["items"][0]["description_bn"] == result["items"][0]["summary_bn"]

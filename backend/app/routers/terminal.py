@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from datetime import datetime, timezone
@@ -8,13 +9,15 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..dependencies import current_subject
+from ..services.catalogue import instrument_catalogue
 from ..services.price_feeds import get_price_feed_manager
-from ..services.scanner import UniverseScanner
 
 router = APIRouter(prefix="/api/market", tags=["terminal-market"])
+logger = logging.getLogger(__name__)
 
 _YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/"
 _YAHOO_SEARCH_URL = "https://query1.finance.yahoo.com/v1/finance/search"
@@ -163,8 +166,6 @@ async def crypto_tickers(_subject: str = Depends(current_subject)) -> dict:
     for row in payload:
         if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
             continue
-        if not row["symbol"].endswith("USDT"):
-            continue
         try:
             quote_volume = float(row.get("quoteVolume") or 0)
         except (TypeError, ValueError, OverflowError):
@@ -172,7 +173,13 @@ async def crypto_tickers(_subject: str = Depends(current_subject)) -> dict:
         if math.isfinite(quote_volume):
             items.append(row)
     items.sort(key=lambda row: float(row.get("quoteVolume") or 0), reverse=True)
-    return {"success": True, "items": items[:500], "source": "BINANCE_SPOT_PUBLIC"}
+    return {
+        "success": True,
+        "items": items,
+        "count": len(items),
+        "universeCount": len(items),
+        "source": "BINANCE_SPOT_PUBLIC",
+    }
 
 
 @router.get("/search")
@@ -183,6 +190,20 @@ async def search_market_instruments(
     pageSize: int = Query(default=50, ge=1, le=100),
     _subject: str = Depends(current_subject),
 ) -> dict:
+    catalogue_result = None
+    try:
+        catalogue_result = await instrument_catalogue.search(
+            q,
+            exchange=exchange,
+            page=page,
+            page_size=pageSize,
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError, OSError, TimeoutError) as exc:
+        logger.warning("Instrument catalogue is unavailable: %s", type(exc).__name__)
+
+    if catalogue_result and catalogue_result["items"]:
+        return catalogue_result
+
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as client:
             response = await client.get(
@@ -193,10 +214,25 @@ async def search_market_instruments(
         response.raise_for_status()
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Instrument search is unavailable") from exc
+        logger.warning("Yahoo instrument search failed: %s", type(exc).__name__)
+        if catalogue_result:
+            return catalogue_result
+        return {
+            "success": True,
+            "items": [],
+            "totalMatches": 0,
+            "totalPages": 1,
+            "page": page,
+            "pageSize": pageSize,
+            "catalogueSize": 0,
+            "catalogueCounts": {},
+            "catalogueStatus": "fallback",
+        }
     rows = payload.get("quotes", []) if isinstance(payload, dict) else []
     if not isinstance(rows, list):
-        raise HTTPException(status_code=502, detail="Instrument search response is invalid")
+        if catalogue_result:
+            return catalogue_result
+        rows = []
     items = []
     for row in rows:
         if not isinstance(row, dict) or not row.get("symbol"):
@@ -225,14 +261,18 @@ async def search_market_instruments(
         items = [item for item in items if item["exchange"] == target_exchange]
     total = len(items)
     start = (page - 1) * pageSize
-    return {
+    result = {
         "success": True,
         "items": items[start:start + pageSize],
         "totalMatches": total,
         "totalPages": max(1, math.ceil(total / pageSize)),
         "page": page,
         "pageSize": pageSize,
+        "catalogueSize": catalogue_result["catalogueSize"] if catalogue_result else 0,
+        "catalogueCounts": catalogue_result["catalogueCounts"] if catalogue_result else {},
+        "catalogueStatus": catalogue_result["catalogueStatus"] if catalogue_result else "fallback",
     }
+    return result
 
 
 @router.get("/candles")
@@ -411,26 +451,36 @@ async def local_coindcx_feed(_subject: str = Depends(current_subject)) -> dict:
 
 @router.get("/deep-scan")
 async def terminal_deep_scan(
-    page: int = Query(default=1, ge=1, le=8),
+    request: Request,
+    page: int = Query(default=1, ge=1, le=500),
     pageSize: int = Query(default=500, ge=1, le=500),
     eligibleOnly: bool = Query(default=False),
     market: str = Query(default="INDIA", pattern="^(INDIA|CRYPTO)$"),
     _subject: str = Depends(current_subject),
 ) -> dict:
-    scanner = UniverseScanner()
-    limit = min(page * pageSize, 4000)
+    scanner = request.app.state.universe_scanner
     try:
         items = (
-            await scanner.scan_crypto(limit)
+            await scanner.scan_crypto(None)
             if market == "CRYPTO"
-            else await scanner.scan_india_tradingview(limit)
+            else await scanner.scan_india_tradingview(None)
         )
-    except (RuntimeError, ValueError, httpx.HTTPError, OSError) as exc:
+    except (
+        RuntimeError, ValueError, httpx.HTTPError, aiohttp.ClientError,
+        asyncio.TimeoutError, OSError,
+    ) as exc:
         raise HTTPException(status_code=502, detail="Market scan is unavailable") from exc
+    scanned_count = len(items)
+    eligible_count = sum(1 for item in items if item.get("eligible") is True)
+    nse_scanned = sum(1 for item in items if item.get("exchange") == "NSE")
+    bse_scanned = sum(1 for item in items if item.get("exchange") == "BSE")
     if eligibleOnly:
         items = [item for item in items if item.get("eligible") is True]
     start = (page - 1) * pageSize
     selected = items[start:start + pageSize]
+    coverage = await instrument_catalogue.coverage()
+    counts = coverage["catalogueCounts"]
+    indian_catalogue_count = counts.get("NSE", 0) + counts.get("BSE", 0)
     return {
         "success": True,
         "items": selected,
@@ -438,5 +488,19 @@ async def terminal_deep_scan(
         "pageSize": pageSize,
         "total": len(items),
         "totalPages": max(1, math.ceil(len(items) / pageSize)),
-        "source": "FASTAPI_SCANNER",
+        "universeCount": scanned_count,
+        "expectedUniverse": scanned_count if market == "CRYPTO" else indian_catalogue_count,
+        "discovered": scanned_count,
+        "baselineScanned": scanned_count,
+        "eligibleCount": eligible_count,
+        "coverageGap": max(0, indian_catalogue_count - scanned_count) if market == "INDIA" else 0,
+        "nseCount": nse_scanned,
+        "bseCount": bse_scanned,
+        "nseUniverseCount": counts.get("NSE", 0),
+        "bseUniverseCount": counts.get("BSE", 0),
+        "cryptoCount": scanned_count if market == "CRYPTO" else 0,
+        "catalogueSize": coverage["catalogueSize"],
+        "catalogueCounts": counts,
+        "catalogueStatus": coverage["catalogueStatus"],
+        "source": "TRADINGVIEW_INDIA_FULL" if market == "INDIA" else "BINANCE_24HR_FULL",
     }

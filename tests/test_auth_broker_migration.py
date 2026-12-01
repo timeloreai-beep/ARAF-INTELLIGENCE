@@ -1,4 +1,5 @@
 import asyncio
+import ast
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ class _MemoryDatabase:
         self.pin = None
         self.otp = None
         self.preferences = None
+        self.vaults = {}
 
     async def get_app_user(self, subject):
         return self.user if self.user and self.user.external_subject == subject else None
@@ -84,6 +86,23 @@ class _MemoryDatabase:
 
     async def upsert_user_preferences(self, subject, preferences):
         self.preferences = SimpleNamespace(user_id=subject, preferences=preferences)
+        return _Status()
+
+    async def get_broker_vault(self, subject, broker):
+        return self.vaults.get((subject, broker))
+
+    async def upsert_broker_vault(self, subject, broker, encrypted_payload):
+        self.vaults[(subject, broker)] = SimpleNamespace(
+            user_id=subject,
+            broker=broker,
+            encrypted_payload=encrypted_payload,
+            status="active",
+            updated_at=None,
+        )
+        return _Status()
+
+    async def delete_broker_vault(self, subject, broker):
+        self.vaults.pop((subject, broker), None)
         return _Status()
 
 
@@ -560,3 +579,123 @@ def test_shoonya_login_route_stores_session_without_exposing_token(monkeypatch):
     stored_token = redis.values["broker:session:shoonya:test-user"][0]["session_token"]
     assert stored_token != "secret-session-token"
     assert brokers._decrypt_broker_session(stored_token) == "secret-session-token"
+
+
+def test_master_mode_stores_shoonya_session_and_coindcx_vault_without_redis(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+        shoonya_api_key="",
+    )
+    database = _MemoryDatabase()
+
+    class DisabledRedis:
+        enabled = False
+
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    monkeypatch.setattr(brokers, "get_settings", lambda: settings)
+
+    async def login(self):
+        self.user_id = "MASTERTRADER"
+        self.session_token = "shoonya-session-token"
+        return {"stat": "Ok", "uname": "Personal Owner"}
+
+    monkeypatch.setattr(brokers.ShoonyaAdapter, "login", login)
+
+    app = _client(authenticated=False, database=database, redis=DisabledRedis())
+    with TestClient(app) as client:
+        master_login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        headers = {"Authorization": f"Bearer {master_login.json()['access_token']}"}
+        shoonya_response = client.post(
+            "/brokers/shoonya/auto-login",
+            headers=headers,
+            json={
+                "uid": "MASTERTRADER",
+                "password": "password",
+                "factor2": "123456",
+                "apiKey": "shoonya-api-key",
+            },
+        )
+        coindcx_response = client.post(
+            "/brokers/vault/save",
+            headers=headers,
+            json={
+                "broker": "COINDCX",
+                "payload": {
+                    "coindcxKey": "coindcx-api-key",
+                    "coindcxSecret": "coindcx-api-secret",
+                },
+            },
+        )
+
+    assert master_login.status_code == 200
+    assert shoonya_response.status_code == 200
+    assert "Could not store Shoonya session" not in shoonya_response.text
+    assert database.user.external_subject == "master-terminal"
+    shoonya_vault = database.vaults[("master-terminal", "SHOONYA")]
+    assert ast.literal_eval(
+        security.decrypt_broker_session(shoonya_vault.encrypted_payload)
+    )["shoonyaToken"] == "shoonya-session-token"
+    assert coindcx_response.status_code == 200
+    assert "Vault Error" not in coindcx_response.text
+    coindcx_vault = database.vaults[("master-terminal", "COINDCX")]
+    assert ast.literal_eval(
+        security.decrypt_broker_session(coindcx_vault.encrypted_payload)
+    ) == {
+        "coindcxKey": "coindcx-api-key",
+        "coindcxSecret": "coindcx-api-secret",
+    }
+    cached_session = app.state.shoonya_session_memory["master-terminal"]
+    assert security.decrypt_broker_session(cached_session["session_token"]) == "shoonya-session-token"
+
+
+def test_master_mode_saves_coindcx_vault_in_memory_without_relational_database(monkeypatch):
+    settings = Settings(
+        _env_file=None,
+        app_env="development",
+        master_password="test-master-password",
+        app_secret="test-application-secret",
+        jwt_secret="test-jwt-secret",
+    )
+
+    class DisabledDatabase:
+        enabled = False
+
+    monkeypatch.setattr(auth, "get_settings", lambda: settings)
+    monkeypatch.setattr(security, "get_settings", lambda: settings)
+    app = _client(
+        authenticated=False,
+        database=DisabledDatabase(),
+        redis=SimpleNamespace(enabled=False),
+    )
+    with TestClient(app) as client:
+        master_login = client.post(
+            "/auth/master-login",
+            json={"password": "test-master-password"},
+        )
+        response = client.post(
+            "/brokers/vault/save",
+            headers={"Authorization": f"Bearer {master_login.json()['access_token']}"},
+            json={
+                "broker": "COINDCX",
+                "payload": {
+                    "coindcxKey": "memory-key",
+                    "coindcxSecret": "memory-secret",
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["persistence"]["health"] == "memory"
+    memory_value = app.state.broker_vault_memory[("master-terminal", "COINDCX")]
+    assert ast.literal_eval(security.decrypt_broker_session(memory_value)) == {
+        "coindcxKey": "memory-key",
+        "coindcxSecret": "memory-secret",
+    }

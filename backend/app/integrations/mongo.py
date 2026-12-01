@@ -62,6 +62,41 @@ class MongoHub:
         result = await self.database[collection].insert_one(record)
         return str(result.inserted_id)
 
+    async def upsert_broker_vault(
+        self, user_id: str, broker: str, encrypted_payload: str
+    ) -> bool:
+        if self.database is None:
+            return False
+        now = datetime.now(timezone.utc)
+        await self.database["broker_vaults"].update_one(
+            {"user_id": user_id, "broker": broker},
+            {
+                "$set": {
+                    "encrypted_payload": encrypted_payload,
+                    "status": "active",
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+        return True
+
+    async def get_broker_vault(self, user_id: str, broker: str) -> dict | None:
+        if self.database is None:
+            return None
+        return await self.database["broker_vaults"].find_one(
+            {"user_id": user_id, "broker": broker}
+        )
+
+    async def delete_broker_vault(self, user_id: str, broker: str) -> bool:
+        if self.database is None:
+            return False
+        await self.database["broker_vaults"].delete_one(
+            {"user_id": user_id, "broker": broker}
+        )
+        return True
+
     async def insert_news_items(self, items: list[dict[str, Any]]) -> None:
         if self.database is None or not items:
             return

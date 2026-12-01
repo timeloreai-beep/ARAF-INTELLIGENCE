@@ -23,7 +23,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..config import Settings, get_settings
-import httpx as _httpx_client
+from .gemini import generate_content_async, generate_content_sync
 
 logger = logging.getLogger(__name__)
 
@@ -487,7 +487,7 @@ class NewsEngine:
         """Generate full readable summaries with market impact (bullish/bearish reason) for latest items."""
         result = []
         for item in self._latest[:50]:
-            summary = self._generate_summary_with_impact(item)
+            summary = item.get("summary") or self._generate_summary_with_impact(item)
             result.append({
                 "id": item.get("id"),
                 "title": item.get("title"),
@@ -505,46 +505,34 @@ class NewsEngine:
         """Translate text using Gemini Flash API (async). English → target language."""
         if not self.settings.gemini_api_key or target_lang in ("en", "en-US"):
             return text
+        lang_names = {
+            "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
+            "hi": "Hindi (शुद्ध हिंदी)",
+            "gu": "Gujarati (શુદ્ધ ગુજરાતી)",
+            "mr": "Marathi (शुद्ध मराठी)",
+            "ta": "Tamil (தென்தமிழ்)",
+        }
+        lang_name = lang_names.get(target_lang, target_lang)
+        prompt = (
+            f"Translate this English financial news into fluent, mature, natural {lang_name}. "
+            "Preserve financial terminology, numbers, and proper nouns. Do not add any commentary, "
+            "explanations, or English phrases. Return only the translation.\n\n"
+            f"Text: {text}"
+        )
+        validate = None
+        if target_lang == "bn":
+            validate = lambda translated: (
+                sum(1 for char in translated if "\u0980" <= char <= "\u09FF")
+                >= len(translated) * 0.3
+            )
         try:
-            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-            api_key = self.settings.gemini_api_key
-            lang_names = {
-                "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
-                "hi": "Hindi (शुद्ध हिंदी)",
-                "gu": "Gujarati (શુદ્ધ ગુજરાતી)",
-                "mr": "Marathi (शुद्ध मराठी)",
-                "ta": "Tamil (தென்தமிழ்)",
-            }
-            lang_name = lang_names.get(target_lang, target_lang)
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": f"Translate this English financial news into fluent, mature, natural {lang_name}. Preserve financial terminology, numbers, and proper nouns. Do not add any commentary, explanations, or English phrases. Return only the translation.\n\nText: {text}"}]}],
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
-            async with _httpx_client.AsyncClient() as client:
-                resp = await client.post(endpoint, json=payload, headers=headers, timeout=15)
-                if resp.status_code != 200:
-                    return text
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    return text
-                content = candidates[0].get("content", "")
-                parts = content.get("parts", [])
-                if not parts:
-                    return text
-                translated = parts[0].get("text", "").strip()
-                if not translated:
-                    return text
-                # Verify script matches target language
-                if target_lang == "bn":
-                    bn_chars = sum(1 for c in translated if '\u0980' <= c <= '\u09FF')
-                    if bn_chars < len(translated) * 0.3:
-                        return text
-                return translated
-        except Exception:
+            return await generate_content_async(
+                self.settings.gemini_api_key,
+                prompt,
+                validate=validate,
+            )
+        except RuntimeError as exc:
+            logger.warning("Gemini translation unavailable for %s: %s", target_lang, exc)
             return text
 
     async def poll_due(self) -> dict[str, Any]:
@@ -835,10 +823,7 @@ class NewsEngine:
 
     def _llm_generate_impact(self, title: str, description: str, category: str, reasons: list) -> str | None:
         """Generate market impact summary using Gemini LLM."""
-        try:
-            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-            api_key = self.settings.gemini_api_key
-            prompt = f"""Analyze this financial news for Indian market impact. Provide a concise 3-line response:
+        prompt = f"""Analyze this financial news for Indian market impact. Provide a concise 3-line response:
 
 NEWS: {title}. {description}
 CATEGORY: {category}
@@ -850,38 +835,35 @@ FORMAT (exactly 3 lines):
 3. REASON: One-line specific reason (e.g., "FII inflows boost liquidity", "Crude spike hurts importers", "Rate hike fears pressure banks").
 
 No extra text, no formatting, no markdown."""
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
-            # Use synchronous call for simplicity in this method
-            import httpx
-            with httpx.Client() as client:
-                resp = client.post(endpoint, json=payload, headers=headers, timeout=10)
-                if resp.status_code != 200:
-                    return None
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    return None
-                content = candidates[0].get("content", "")
-                parts = content.get("parts", [])
-                if not parts:
-                    return None
-                llm_response = parts[0].get("text", "").strip()
-                if not llm_response:
-                    return None
-                # Parse the 3-line response
-                lines = [ln.strip() for ln in llm_response.split("\n") if ln.strip()]
-                if len(lines) >= 3:
-                    summary_line = lines[0].replace("SUMMARY:", "").strip()
-                    impact_line = lines[1].replace("IMPACT:", "").strip()
-                    reason_line = lines[2].replace("REASON:", "").strip()
-                    return f"{summary_line}. Impact: {impact_line}. Reason: {reason_line}."
-        except Exception:
+        def has_required_fields(response: str) -> bool:
+            labels = set()
+            for line in response.splitlines():
+                match = re.match(r"^\s*\d+[.)]\s*", line)
+                normalized = line[match.end():] if match else line
+                label, separator, _ = normalized.partition(":")
+                if separator:
+                    labels.add(label.strip().upper())
+            return {"SUMMARY", "IMPACT", "REASON"}.issubset(labels)
+
+        try:
+            llm_response = generate_content_sync(
+                self.settings.gemini_api_key,
+                prompt,
+                validate=has_required_fields,
+            )
+            fields = {}
+            for line in llm_response.splitlines():
+                match = re.match(r"^\s*\d+[.)]\s*", line)
+                normalized = line[match.end():] if match else line
+                label, separator, value = normalized.partition(":")
+                if separator:
+                    fields[label.strip().upper()] = value.strip()
+            return (
+                f"{fields['SUMMARY']}. Impact: {fields['IMPACT']}. "
+                f"Reason: {fields['REASON']}."
+            )
+        except (RuntimeError, KeyError) as exc:
+            logger.warning("Gemini news impact generation unavailable: %s", exc)
             return None
 
     async def _translate_fresh_items(self, items: list[dict[str, Any]]) -> None:

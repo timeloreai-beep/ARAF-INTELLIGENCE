@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 import uuid
 from typing import Literal
@@ -550,7 +551,7 @@ async def scan_for_opportunities(
                 "opportunities": [],
                 "blocked": {"SHOONYA_FEED_UNAVAILABLE": 1},
             }
-        universe = await scanner.scan_india_tradingview(5000)
+        universe = await scanner.scan_india_tradingview(None)
         index_candidates = [
             {
                 "symbol": symbol,
@@ -573,7 +574,7 @@ async def scan_for_opportunities(
         exchange = None
     else:
         try:
-            universe = await scanner.scan_crypto(1000)
+            universe = await scanner.scan_crypto(None)
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=503,
@@ -599,6 +600,30 @@ async def scan_for_opportunities(
         for item in news_snapshot.get("items", [])
         if item.get("title")
     ]
+    news_symbols = {
+        symbol
+        for item in news_items
+        for symbol in re.findall(r"\b[A-Z][A-Z0-9]{1,14}\b", item["title"].upper())
+    }
+    for item in universe:
+        item["news_catalyst"] = bool(
+            str(item.get("symbol") or "").upper() in news_symbols
+            or str(item.get("underlying") or "").upper() in news_symbols
+        )
+    ranked = sorted(
+        (item for item in universe if item.get("eligible")),
+        key=lambda item: (
+            bool(item.get("news_catalyst")),
+            abs(float(item.get("change_pct") or 0)),
+            float(item.get("rvol") or 0),
+            float(item.get("turnover") or item.get("volume") or 0),
+        ),
+        reverse=True,
+    )
+    if payload.market == "INDIA":
+        candidates = index_candidates + ranked[:payload.limit]
+    else:
+        candidates = ranked[:payload.limit]
 
     semaphore = asyncio.Semaphore(5)
     blocked: dict[str, int] = {}
@@ -861,7 +886,10 @@ async def scan_for_opportunities(
                         "direction": direction,
                         "market": payload.market,
                         "status": "ACTIVE",
+                        "state": "LIVE",
+                        "symbol": item["symbol"],
                         "updated_at": status_timestamp,
+                        "last_scan_at": status_timestamp,
                     }
                 request.app.state.market_master_statuses = master_statuses
                 report["masterName"] = "Aahil" if payload.market == "CRYPTO" else "Araf"

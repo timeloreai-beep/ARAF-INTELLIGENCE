@@ -98,7 +98,9 @@ async def scan_india(
 ) -> dict:
     if payload.exchange == "CRYPTO":
         raise HTTPException(status_code=422, detail="Use /scanner/crypto for crypto scans")
-    items = await UniverseScanner().scan_india_tradingview(payload.limit)
+    scanner = getattr(request.app.state, "universe_scanner", None) or UniverseScanner()
+    items = await scanner.scan_india_tradingview(payload.limit)
+    scanned_count = len(items)
     if payload.eligible_only:
         items = [item for item in items if item["eligible"]]
     if payload.exchange in {"NSE", "BSE"}:
@@ -107,6 +109,8 @@ async def scan_india(
     return {
         "success": True,
         "count": len(items),
+        "universeCount": scanned_count,
+        "eligibleCount": sum(1 for item in items if item.get("eligible") is True),
         "items": items,
         "persistence": persistence,
         "persistence_degraded": _persistence_degraded(persistence),
@@ -120,18 +124,22 @@ async def scan_crypto(
     subject: str = Depends(current_subject),
 ) -> dict:
     try:
-        items = await UniverseScanner().scan_crypto(payload.limit)
+        scanner = getattr(request.app.state, "universe_scanner", None) or UniverseScanner()
+        items = await scanner.scan_crypto(payload.limit)
     except RuntimeError as exc:
         raise HTTPException(
             status_code=503,
             detail="Crypto market data sources are unavailable",
         ) from exc
+    scanned_count = len(items)
     if payload.eligible_only:
         items = [item for item in items if item["eligible"]]
     persistence = await _persist_scan(request, subject, "CRYPTO", items)
     return {
         "success": True,
         "count": len(items),
+        "universeCount": scanned_count,
+        "eligibleCount": sum(1 for item in items if item.get("eligible") is True),
         "items": items,
         "persistence": persistence,
         "persistence_degraded": _persistence_degraded(persistence),

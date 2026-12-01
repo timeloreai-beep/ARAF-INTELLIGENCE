@@ -1,5 +1,4 @@
 import logging
-import asyncio
 from typing import Any
 
 import httpx
@@ -7,6 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
+from ..services.gemini import generate_content_async
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai_guardian", tags=["ai_guardian"])
@@ -76,61 +76,19 @@ CRITICAL RULES:
     return context_block
 
 
-async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str, max_retries: int = 2) -> str:
-    """Call Gemini API with Bengali enforcement via retry."""
-    endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    api_key = settings.gemini_api_key
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": api_key,
-    }
-
-    for attempt in range(max_retries):
-        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(endpoint, json=payload, headers=headers)
-            if resp.status_code != 200:
-                if attempt == max_retries - 1:
-                    raise RuntimeError(f"Gemini API failed: {resp.status_code}")
-                await asyncio.sleep(0.5 * (attempt + 1))
-                continue
-            data = resp.json()
-
-        candidates = data.get("candidates", [])
-        if not candidates:
-            if attempt == max_retries - 1:
-                raise RuntimeError("No response from Gemini API")
-            await asyncio.sleep(0.5 * (attempt + 1))
-            continue
-
-        content = candidates[0].get("content", {})
-        parts = content.get("parts", [])
-        if not parts:
-            if attempt == max_retries - 1:
-                raise RuntimeError("No content parts in Gemini response")
-            await asyncio.sleep(0.5 * (attempt + 1))
-            continue
-
-        reply = parts[0].get("text", "").strip()
-        if not reply:
-            if attempt == max_retries - 1:
-                raise RuntimeError("Empty response from Gemini API")
-            await asyncio.sleep(0.5 * (attempt + 1))
-            continue
-
-        # Bengali enforcement check
-        if lang_name and "bn" in str(lang_name).lower():
-            bangla_ratio = sum(1 for c in reply if "\u0980" <= c <= "\u09FF") / max(len(reply), 1)
-            if bangla_ratio >= 0.5:
-                return reply
-            # Strengthen Bengali instruction for retry
-            prompt += "\n\n[STRICT: আপনার উত্তর শুধুমাত্র পাকা ও শুদ্ধ বাংলা (পূর্ণাঙ্গ বাংলা লিপিতে) হতে হবে। কোনো ইংরেজি শব্দ বা বাক্য ব্যবহার করবেন না। শুধু বাংলা ভাষায় উত্তর দিন।]"
-            await asyncio.sleep(0.5)
-            continue
-
-        return reply
-
-    raise RuntimeError("Gemini did not return a response in the requested language")
+async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str) -> str:
+    """Call Gemini using the configured model fallback order."""
+    validate = None
+    if lang_name and "bn" in str(lang_name).lower():
+        validate = lambda reply: (
+            sum(1 for char in reply if "\u0980" <= char <= "\u09FF")
+            / max(len(reply), 1)
+        ) >= 0.5
+    return await generate_content_async(
+        settings.gemini_api_key,
+        prompt,
+        validate=validate,
+    )
 
 
 @router.post("", response_model=dict)

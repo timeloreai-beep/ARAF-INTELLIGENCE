@@ -431,11 +431,10 @@ async def _place_order_unlocked(
                     status_code=403,
                     detail={"code": "SERVER_AUTO_TRADE_GATE_REJECTED"},
                 )
-        else:
+        elif trusted_opportunity is not None:
             opportunity = trusted_opportunity
             if (
-                not opportunity
-                or not opportunity.get("serverGatesPassed")
+                not opportunity.get("serverGatesPassed")
                 or not opportunity.get("executionEligible")
                 or int(opportunity.get("fusionScore", 0)) < 90
             ):
@@ -448,36 +447,44 @@ async def _place_order_unlocked(
                     status_code=403,
                     detail={"code": "PAPER_POSITION_LIFECYCLE_UNAVAILABLE"},
                 )
-        expected_values = (
-            (payload.symbol, opportunity.get("orderKey")),
-            (payload.exchange, opportunity.get("exchange")),
-            (payload.side, opportunity.get("side")),
-        )
-        if any(actual != expected for actual, expected in expected_values) or any(
-            abs(float(actual or 0) - float(expected or 0)) > 1e-8
-            for actual, expected in (
-                (payload.quantity, opportunity.get("quantity")),
-                (payload.entry_price, opportunity.get("entry")),
-                (payload.stop_loss, opportunity.get("sl")),
-                (payload.take_profit, opportunity.get("target")),
+        else:
+            if not getattr(request.app.state, "paper_lifecycle_ready", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "PAPER_POSITION_LIFECYCLE_UNAVAILABLE"},
+                )
+            opportunity = {}
+        if payload.is_auto_trade or trusted_opportunity is not None:
+            expected_values = (
+                (payload.symbol, opportunity.get("orderKey")),
+                (payload.exchange, opportunity.get("exchange")),
+                (payload.side, opportunity.get("side")),
             )
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail={"code": "ORDER_DOES_NOT_MATCH_SERVER_OPPORTUNITY"},
-            )
-        if (
-            payload.broker_token != opportunity.get("brokerToken")
-            or payload.trailing_distance is None
-            or abs(
-                float(payload.trailing_distance)
-                - float(opportunity.get("trailingDistance") or 0)
-            ) > 1e-8
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail={"code": "ORDER_DOES_NOT_MATCH_SERVER_OPPORTUNITY"},
-            )
+            if any(actual != expected for actual, expected in expected_values) or any(
+                abs(float(actual or 0) - float(expected or 0)) > 1e-8
+                for actual, expected in (
+                    (payload.quantity, opportunity.get("quantity")),
+                    (payload.entry_price, opportunity.get("entry")),
+                    (payload.stop_loss, opportunity.get("sl")),
+                    (payload.take_profit, opportunity.get("target")),
+                )
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "ORDER_DOES_NOT_MATCH_SERVER_OPPORTUNITY"},
+                )
+            if (
+                payload.broker_token != opportunity.get("brokerToken")
+                or payload.trailing_distance is None
+                or abs(
+                    float(payload.trailing_distance)
+                    - float(opportunity.get("trailingDistance") or 0)
+                ) > 1e-8
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "ORDER_DOES_NOT_MATCH_SERVER_OPPORTUNITY"},
+                )
         if payload.is_auto_trade:
             settings = await hub.get_settings(subject)
             if not settings.get("enabled"):

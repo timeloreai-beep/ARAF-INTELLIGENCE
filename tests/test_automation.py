@@ -525,5 +525,76 @@ def test_server_rejects_reenabling_auto_trade_under_risk_lock(monkeypatch):
     asyncio.run(run())
 
 
+def test_auto_trade_market_toggles_persist_when_server_risk_guard_is_clear(monkeypatch):
+    from backend.app.routers.automation import (
+        AutomationSettingsPayload,
+        update_automation_settings,
+    )
+    from backend.app.services.risk import RiskGuardian
+    from backend.app.services.automation import OpportunityHub
+
+    class FakeDatabase:
+        enabled = True
+        stored = {"india_enabled": False, "crypto_enabled": False}
+
+        async def get_admin_control(self):
+            return SimpleNamespace(global_kill_switch=False)
+
+        async def get_user_preferences(self, user_id):
+            return SimpleNamespace(preferences={"automation": dict(self.stored)})
+
+        async def upsert_user_preferences(self, user_id, preferences):
+            self.stored = dict(preferences["automation"])
+            return SimpleNamespace(primary_applied=True, backup_applied=False)
+
+    class FakeRedis:
+        enabled = False
+
+    async def load_settings(request, subject):
+        return dict(request.app.state.database.stored)
+
+    async def clear_risk_lock(request, subject, guardian):
+        return SimpleNamespace(is_hard_locked=False)
+
+    monkeypatch.setattr(
+        "backend.app.routers.automation._load_persisted_settings", load_settings
+    )
+    monkeypatch.setattr(
+        "backend.app.routers.automation.load_risk_state", clear_risk_lock
+    )
+
+    async def run():
+        database = FakeDatabase()
+        request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    database=database,
+                    redis=FakeRedis(),
+                    risk_guardian=RiskGuardian(),
+                    opportunity_hub=OpportunityHub(),
+                )
+            )
+        )
+        for field in ("crypto_enabled", "india_enabled"):
+            enabled = await update_automation_settings(
+                AutomationSettingsPayload(**{field: True}),
+                request,
+                subject="clear-risk-user",
+            )
+            assert enabled["success"] is True
+            assert enabled["automation"][field] is True
+            assert database.stored[field] is True
+
+            disabled = await update_automation_settings(
+                AutomationSettingsPayload(**{field: False}),
+                request,
+                subject="clear-risk-user",
+            )
+            assert disabled["automation"][field] is False
+            assert database.stored[field] is False
+
+    asyncio.run(run())
+
+
 async def _async_value(value):
     return value

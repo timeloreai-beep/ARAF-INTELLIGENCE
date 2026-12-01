@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 from backend.app.integrations.database import (
     DatabaseHub,
@@ -43,6 +44,64 @@ def test_persistence_status_never_claims_replication_for_partial_write():
     assert status.health == "partial"
     assert not status.replicated
     assert status.as_dict()["health"] == "partial"
+
+
+def test_broker_vault_uses_owner_uuid_but_stable_subject_key():
+    hub = object.__new__(DatabaseHub)
+    hub.sessions = object()
+    hub.backup_sessions = None
+    written = {}
+
+    async def get_owner(subject):
+        assert subject == "master-terminal"
+        return SimpleNamespace(id="e9c60fc7-99d4-506b-9e90-daa8cb9f29df")
+
+    async def write_model(record, **_kwargs):
+        written["record"] = record
+        return PersistenceStatus(primary_applied=True)
+
+    hub.get_app_user = get_owner
+    hub.write_model = write_model
+    status = asyncio.run(
+        hub.upsert_broker_vault("master-terminal", "COINDCX", "encrypted")
+    )
+
+    assert status.primary_applied
+    assert written["record"].user_id == "e9c60fc7-99d4-506b-9e90-daa8cb9f29df"
+    assert written["record"].encrypted_payload == "encrypted"
+
+
+def test_app_user_upsert_preserves_existing_database_uuid():
+    hub = object.__new__(DatabaseHub)
+    hub.sessions = object()
+    hub.backup_sessions = None
+    written = {}
+
+    async def get_owner(subject):
+        assert subject == "master-terminal"
+        return AppUser(
+            id="existing-owner-uuid",
+            external_subject=subject,
+            role="master",
+        )
+
+    async def write_model(record, **_kwargs):
+        written["record"] = record
+        return PersistenceStatus(primary_applied=True)
+
+    hub.get_app_user = get_owner
+    hub.write_model = write_model
+    status = asyncio.run(
+        hub.upsert_app_user(
+            external_subject="master-terminal",
+            provider="master",
+            role="master",
+            is_active=True,
+        )
+    )
+
+    assert status.primary_applied
+    assert written["record"].id == "existing-owner-uuid"
 
 
 def test_replication_outbox_payload_restores_quote_types():

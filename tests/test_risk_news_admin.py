@@ -469,3 +469,72 @@ def test_order_route_rejects_risk_reward_below_two_to_one():
         "code": "MINIMUM_RISK_REWARD_NOT_MET",
         "minimum_rr": 2,
     }
+
+
+def test_manual_paper_order_does_not_require_server_opportunity(monkeypatch):
+    class FakeDatabase:
+        enabled = True
+
+        async def get_order(self, subject, client_order_id):
+            return None
+
+        async def get_admin_control(self):
+            return None
+
+        async def upsert_paper_entry(self, **values):
+            return PersistenceStatus(
+                operation="paper_entry",
+                primary_applied=True,
+                backup_applied=True,
+            )
+
+        async def add_audit_event(self, **values):
+            return PersistenceStatus(
+                operation="audit_event",
+                primary_applied=True,
+                backup_applied=True,
+            )
+
+    class DisabledIntegration:
+        enabled = False
+
+    async def no_risk_state_load(*args):
+        return None
+
+    async def no_risk_state_persist(*args):
+        return {}
+
+    from backend.app.routers import orders
+
+    monkeypatch.setattr(orders, "load_risk_state", no_risk_state_load)
+    monkeypatch.setattr(orders, "persist_risk_state", no_risk_state_persist)
+    state = SimpleNamespace(
+        database=FakeDatabase(),
+        redis=DisabledIntegration(),
+        mongo=DisabledIntegration(),
+        paper_lifecycle_ready=True,
+        paper_setup_locks={},
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    payload = OrderRequest(
+        symbol="RELIANCE",
+        side="BUY",
+        quantity=1,
+        mode="PAPER",
+        entry_price=10000,
+        stop_loss=9000,
+        take_profit=12000,
+        client_order_id="MANUAL_PAPER_001",
+    )
+
+    result = asyncio.run(
+        place_order(
+            payload,
+            request,
+            subject="manual-paper-user",
+            guardian=RiskGuardian(),
+        )
+    )
+
+    assert result["success"] is True
+    assert result["state"] == "PAPER_FILLED"

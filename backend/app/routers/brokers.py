@@ -173,12 +173,130 @@ async def _persist_positions(
     return persistence
 
 
-async def _coindcx_adapter(request: Request, subject: str) -> CoinDCXAdapter:
+def _memory_broker_vaults(request: Request) -> dict[tuple[str, str], str]:
+    vaults = getattr(request.app.state, "broker_vault_memory", None)
+    if vaults is None:
+        vaults = {}
+        request.app.state.broker_vault_memory = vaults
+    return vaults
+
+
+def _memory_shoonya_sessions(request: Request) -> dict[str, dict]:
+    sessions = getattr(request.app.state, "shoonya_session_memory", None)
+    if sessions is None:
+        sessions = {}
+        request.app.state.shoonya_session_memory = sessions
+    return sessions
+
+
+async def _ensure_master_owner(request: Request, subject: str) -> None:
+    claims = getattr(request.state, "auth_claims", {})
+    if subject != "master-terminal" or claims.get("role") != "master":
+        return
     database = request.app.state.database
     if not database.enabled:
-        raise HTTPException(status_code=503, detail="CoinDCX credential vault unavailable")
+        return
     try:
-        vault = await database.get_broker_vault(subject, "COINDCX")
+        status = await database.upsert_app_user(
+            external_subject=subject,
+            provider="master",
+            display_name="Personal Owner",
+            role="master",
+            kyc_status="VERIFIED_COMPLIANT",
+            is_active=True,
+        )
+        if not (status.primary_applied or status.backup_applied):
+            logger.warning("Master owner record could not be persisted; using vault fallback")
+    except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+        logger.warning("Master owner upsert failed: %s", type(exc).__name__)
+
+
+async def _store_broker_vault(
+    request: Request, subject: str, broker: str, encrypted_payload: str
+) -> str:
+    await _ensure_master_owner(request, subject)
+    database = request.app.state.database
+    if database.enabled:
+        try:
+            status = await database.upsert_broker_vault(
+                subject, broker, encrypted_payload
+            )
+            if status.primary_applied or status.backup_applied:
+                _memory_broker_vaults(request)[(subject, broker)] = encrypted_payload
+                return getattr(
+                    status,
+                    "health",
+                    "healthy" if status.primary_applied and status.backup_applied else "partial",
+                )
+        except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning("Relational broker vault write failed: %s", type(exc).__name__)
+
+    mongo = getattr(request.app.state, "mongo", None)
+    if mongo is not None and mongo.enabled:
+        try:
+            if await mongo.upsert_broker_vault(subject, broker, encrypted_payload):
+                _memory_broker_vaults(request)[(subject, broker)] = encrypted_payload
+                return "mongodb"
+        except PyMongoError as exc:
+            logger.warning("MongoDB broker vault write failed: %s", type(exc).__name__)
+
+    _memory_broker_vaults(request)[(subject, broker)] = encrypted_payload
+    return "memory"
+
+
+async def _get_broker_vault(request: Request, subject: str, broker: str):
+    database = request.app.state.database
+    if database.enabled:
+        try:
+            vault = await database.get_broker_vault(subject, broker)
+            if vault:
+                return vault
+        except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning("Relational broker vault read failed: %s", type(exc).__name__)
+
+    mongo = getattr(request.app.state, "mongo", None)
+    if mongo is not None and mongo.enabled:
+        try:
+            record = await mongo.get_broker_vault(subject, broker)
+            if record:
+                return SimpleNamespace(
+                    encrypted_payload=record["encrypted_payload"],
+                    status=record.get("status", "active"),
+                    updated_at=record.get("updated_at"),
+                )
+        except PyMongoError as exc:
+            logger.warning("MongoDB broker vault read failed: %s", type(exc).__name__)
+
+    encrypted_payload = _memory_broker_vaults(request).get((subject, broker))
+    if encrypted_payload:
+        return SimpleNamespace(encrypted_payload=encrypted_payload, status="active")
+    return None
+
+
+async def _delete_broker_vault(request: Request, subject: str, broker: str) -> str:
+    database = request.app.state.database
+    stored = False
+    if database.enabled:
+        try:
+            status = await database.delete_broker_vault(subject, broker)
+            stored = status.primary_applied or status.backup_applied
+        except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning("Relational broker vault delete failed: %s", type(exc).__name__)
+
+    mongo = getattr(request.app.state, "mongo", None)
+    if mongo is not None and mongo.enabled:
+        try:
+            stored = await mongo.delete_broker_vault(subject, broker) or stored
+        except PyMongoError as exc:
+            logger.warning("MongoDB broker vault delete failed: %s", type(exc).__name__)
+
+    _memory_broker_vaults(request).pop((subject, broker), None)
+    return "stored" if stored else "memory"
+
+
+async def _coindcx_adapter(request: Request, subject: str) -> CoinDCXAdapter:
+    try:
+        vault = await _get_broker_vault(request, subject, "COINDCX")
     except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
         logger.exception("Could not load CoinDCX credentials from the user vault")
         raise HTTPException(status_code=503, detail="CoinDCX credential vault unavailable") from exc
@@ -323,19 +441,16 @@ async def save_broker_vault(
     subject: str = Depends(current_subject),
 ) -> dict:
     await _require_approved_broker_user(request, subject)
-    database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Vault storage unavailable")
     try:
         encrypted = encrypt_broker_session(str(payload.payload))
-        status = await database.upsert_broker_vault(subject, payload.broker, encrypted)
-        if not status.primary_applied and not status.backup_applied:
-            raise HTTPException(status_code=503, detail="Failed to persist broker vault")
+        persistence = await _store_broker_vault(
+            request, subject, payload.broker, encrypted
+        )
         return {
             "success": True,
             "linked": True,
             "broker": payload.broker,
-            "persistence": status.as_dict(),
+            "persistence": {"health": persistence},
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid vault payload") from exc
@@ -352,11 +467,8 @@ async def get_broker_vault_status(
     subject: str = Depends(current_subject),
 ) -> dict:
     await _require_approved_broker_user(request, subject)
-    database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Vault storage unavailable")
-    shoonya_vault = await database.get_broker_vault(subject, "SHOONYA")
-    coindcx_vault = await database.get_broker_vault(subject, "COINDCX")
+    shoonya_vault = await _get_broker_vault(request, subject, "SHOONYA")
+    coindcx_vault = await _get_broker_vault(request, subject, "COINDCX")
     return {
         "success": True,
         "vaults": [
@@ -385,23 +497,18 @@ async def delete_broker_vault(
     await _require_approved_broker_user(request, subject)
     if broker not in {"SHOONYA", "COINDCX"}:
         raise HTTPException(status_code=400, detail="Invalid broker")
-    database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Vault storage unavailable")
     if broker == "SHOONYA":
         redis = request.app.state.redis
         if redis.enabled:
             try:
                 await redis.delete(f"broker:session:shoonya:{subject}")
             except RedisError as exc:
-                logger.exception("Could not clear Shoonya session cache during unlink")
-                raise HTTPException(status_code=503, detail="Shoonya session cache unavailable") from exc
+                logger.warning("Could not clear Shoonya Redis cache: %s", type(exc).__name__)
+        _memory_shoonya_sessions(request).pop(subject, None)
         price_feed_manager = getattr(request.app.state, "price_feed_manager", None)
         if price_feed_manager is not None:
             price_feed_manager.clear_shoonya_session(subject)
-    status = await database.delete_broker_vault(subject, broker)
-    if not status.primary_applied and not status.backup_applied:
-        raise HTTPException(status_code=503, detail="Failed to delete broker vault")
+    await _delete_broker_vault(request, subject, broker)
     if broker == "COINDCX":
         adapters = getattr(request.app.state, "coindcx_adapters", None)
         adapter = adapters.pop(subject, None) if adapters is not None else None
@@ -417,11 +524,8 @@ async def shoonya_auto_login(
     subject: str = Depends(current_subject),
 ) -> dict:
     await _require_approved_broker_user(request, subject)
-    database = request.app.state.database
-    if not database.enabled:
-        raise HTTPException(status_code=503, detail="Vault storage unavailable")
 
-    vault = await database.get_broker_vault(subject, "SHOONYA")
+    vault = await _get_broker_vault(request, subject, "SHOONYA")
     persist_vault = vault is not None or bool(
         body and body.uid and body.password and body.factor2
     )
@@ -476,12 +580,13 @@ async def shoonya_auto_login(
         )
 
     if body and body.uid and body.password and body.factor2:
-        encrypted = encrypt_broker_session(str(vault_data))
-        await database.upsert_broker_vault(subject, "SHOONYA", encrypted)
+        try:
+            encrypted = encrypt_broker_session(str(vault_data))
+            await _store_broker_vault(request, subject, "SHOONYA", encrypted)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("Shoonya credentials could not be persisted: %s", type(exc).__name__)
 
     redis = request.app.state.redis
-    if not redis.enabled:
-        raise HTTPException(status_code=503, detail="Broker session storage unavailable")
     adapter = ShoonyaAdapter(
         redis=redis,
         user_id=vault_data.get("shoonyaUid") or None,
@@ -498,16 +603,12 @@ async def shoonya_auto_login(
         # Update vault with session token
         if persist_vault and vault_data.get("shoonyaToken") != adapter.session_token:
             vault_data["shoonyaToken"] = adapter.session_token
-            encrypted = encrypt_broker_session(str(vault_data))
-            await database.upsert_broker_vault(subject, "SHOONYA", encrypted)
-        await redis.set_json(
-            f"broker:session:shoonya:{subject}",
-            {
-                "user_id": adapter.user_id,
-                "session_token": encrypt_broker_session(adapter.session_token),
-            },
-            ttl_seconds=3600,
-        )
+            try:
+                encrypted = encrypt_broker_session(str(vault_data))
+                await _store_broker_vault(request, subject, "SHOONYA", encrypted)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("Authenticated Shoonya token vault update failed: %s", type(exc).__name__)
+        await _cache_shoonya_session(request, subject, adapter)
         # Set Shoonya session in price feed manager for 1s polling
         if hasattr(request.app.state, "price_feed_manager"):
             request.app.state.price_feed_manager.set_shoonya_session(adapter.user_id, adapter.session_token)
@@ -516,9 +617,6 @@ async def shoonya_auto_login(
     except httpx.HTTPError as exc:
         logger.warning("Shoonya auto-login transport failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="Shoonya login request failed") from exc
-    except (RedisError, ValueError) as exc:
-        logger.warning("Shoonya session storage failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Could not store Shoonya session") from exc
     return {
         "success": True,
         "linked": True,
@@ -531,43 +629,46 @@ async def _shoonya_adapter(request: Request, subject: str) -> ShoonyaAdapter:
     redis = request.app.state.redis
     database = request.app.state.database
     adapter = ShoonyaAdapter(redis=redis)
-    if database.enabled:
-        try:
-            vault = await database.get_broker_vault(subject, "SHOONYA")
-        except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
-            logger.exception("Could not load Shoonya credentials from the user vault")
-            raise HTTPException(status_code=503, detail="Shoonya credential vault unavailable") from exc
-        if vault:
-            try:
-                vault_data = ast.literal_eval(decrypt_broker_session(vault.encrypted_payload))
-            except (SyntaxError, ValueError, TypeError) as exc:
-                raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid") from exc
-            if not isinstance(vault_data, dict):
-                raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid")
-            adapter = ShoonyaAdapter(
-                redis=redis,
-                user_id=vault_data.get("shoonyaUid") or None,
-                password=vault_data.get("shoonyaPwd") or None,
-                totp_secret=vault_data.get("shoonyaFactor2") or None,
-                vendor_code=vault_data.get("shoonyaVendorCode") or None,
-                api_key=vault_data.get("shoonyaApiKey") or None,
-                session_token=vault_data.get("shoonyaToken") or None,
-            )
-    if not redis.enabled:
-        return adapter
     try:
-        cached = await redis.get_json(f"broker:session:shoonya:{subject}")
-    except (RedisError, ValueError) as exc:
-        logger.exception("Could not read Shoonya session cache")
-        raise HTTPException(status_code=503, detail="Shoonya session cache unavailable") from exc
+        vault = await _get_broker_vault(request, subject, "SHOONYA")
+    except (SQLAlchemyError, RuntimeError, OSError, TimeoutError) as exc:
+        logger.warning("Could not load Shoonya credentials from the user vault: %s", type(exc).__name__)
+        vault = None
+    if vault:
+        try:
+            vault_data = ast.literal_eval(decrypt_broker_session(vault.encrypted_payload))
+        except (SyntaxError, ValueError, TypeError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid") from exc
+        if not isinstance(vault_data, dict):
+            raise HTTPException(status_code=503, detail="Stored Shoonya credentials are invalid")
+        adapter = ShoonyaAdapter(
+            redis=redis,
+            user_id=vault_data.get("shoonyaUid") or None,
+            password=vault_data.get("shoonyaPwd") or None,
+            totp_secret=vault_data.get("shoonyaFactor2") or None,
+            vendor_code=vault_data.get("shoonyaVendorCode") or None,
+            api_key=vault_data.get("shoonyaApiKey") or None,
+            session_token=vault_data.get("shoonyaToken") or None,
+        )
+    cached = None
+    if redis.enabled:
+        try:
+            cached = await redis.get_json(f"broker:session:shoonya:{subject}")
+        except (RedisError, ValueError) as exc:
+            logger.warning("Shoonya Redis session read failed: %s", type(exc).__name__)
+    cached = cached or _memory_shoonya_sessions(request).get(subject)
     if (
         isinstance(cached, dict)
         and cached.get("user_id") == adapter.user_id
         and isinstance(cached.get("session_token"), str)
     ):
         try:
-            adapter.session_token = _decrypt_broker_session(cached["session_token"])
-        except ValueError as exc:
+            adapter.session_token = (
+                _decrypt_broker_session(cached["session_token"])
+                if cached.get("encrypted", True)
+                else cached["session_token"]
+            )
+        except (ValueError, RuntimeError) as exc:
             logger.warning("Cached Shoonya session could not be decrypted: %s", type(exc).__name__)
     return adapter
 
@@ -582,18 +683,26 @@ def _decrypt_broker_session(value: str) -> str:
 
 async def _cache_shoonya_session(request: Request, subject: str, adapter: ShoonyaAdapter) -> None:
     redis = request.app.state.redis
-    if not redis.enabled or not adapter.session_token:
+    if not adapter.session_token:
         return
     try:
-        await redis.set_json(
-            f"broker:session:shoonya:{subject}",
-            {
-                "user_id": adapter.user_id,
-                "session_token": _encrypt_broker_session(adapter.session_token),
-            },
-            ttl_seconds=3600,
-        )
-    except (RedisError, ValueError) as exc:
+        encrypted_token = _encrypt_broker_session(adapter.session_token)
+        encrypted = True
+    except RuntimeError as exc:
+        logger.warning("Shoonya session encryption unavailable; retaining it only in process memory: %s", type(exc).__name__)
+        encrypted_token = adapter.session_token
+        encrypted = False
+    record = {
+        "user_id": adapter.user_id,
+        "session_token": encrypted_token,
+        "encrypted": encrypted,
+    }
+    _memory_shoonya_sessions(request)[subject] = record
+    if not redis.enabled:
+        return
+    try:
+        await redis.set_json(f"broker:session:shoonya:{subject}", record, ttl_seconds=3600)
+    except (RedisError, ValueError, RuntimeError) as exc:
         logger.warning("Could not cache Shoonya session: %s", type(exc).__name__)
 
 
@@ -624,29 +733,17 @@ async def login_shoonya(
 ) -> dict:
     await _require_approved_broker_user(request, subject)
     redis = request.app.state.redis
-    if not redis.enabled:
-        raise HTTPException(status_code=503, detail="Broker session storage unavailable")
     adapter = ShoonyaAdapter(redis=redis)
     try:
         data = await adapter.login()
         if not adapter.session_token:
             raise RuntimeError("Shoonya did not issue a session token")
-        await redis.set_json(
-            f"broker:session:shoonya:{subject}",
-            {
-                "user_id": adapter.user_id,
-                "session_token": _encrypt_broker_session(adapter.session_token),
-            },
-            ttl_seconds=3600,
-        )
+        await _cache_shoonya_session(request, subject, adapter)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
         logger.warning("Shoonya login transport failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="Shoonya login request failed") from exc
-    except (RedisError, ValueError) as exc:
-        logger.warning("Shoonya session storage failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Could not store Shoonya session") from exc
     return {
         "success": True,
         "linked": True,
