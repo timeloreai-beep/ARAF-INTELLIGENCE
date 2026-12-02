@@ -111,14 +111,16 @@ class DatabaseHub:
             self.engine = create_async_engine(
                 self.primary_url,
                 pool_pre_ping=True,
-                connect_args={"ssl": "require"},
+                pool_timeout=5,
+                connect_args={"ssl": "require", "command_timeout": 5},
             )
             self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         if self.backup_url:
             self.backup_engine = create_async_engine(
                 self.backup_url,
                 pool_pre_ping=True,
-                connect_args={"ssl": "require"},
+                pool_timeout=5,
+                connect_args={"ssl": "require", "command_timeout": 5},
             )
             self.backup_sessions = async_sessionmaker(
                 self.backup_engine, expire_on_commit=False

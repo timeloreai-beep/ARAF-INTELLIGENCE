@@ -161,8 +161,8 @@ def test_ipo_news_translation_failure_keeps_original_items_visible(monkeypatch):
             raise GeminiAPIError(
                 429,
                 "Quota exceeded",
-                "gemini-2.5-flash",
-                [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+                "gemini-flash-lite-latest",
+                [{"model": "gemini-flash-lite-latest", "status_code": 429, "message": "Quota exceeded"}],
             )
 
     app = FastAPI()

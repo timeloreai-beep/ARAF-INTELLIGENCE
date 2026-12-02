@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from datetime import datetime, timezone
 import logging
 import math
@@ -11,6 +12,126 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 _BINANCE_TICKER_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
+_NSE_FALLBACK_SYMBOLS = tuple(
+    """
+    RELIANCE TCS HDFCBANK ICICIBANK INFY SBIN BHARTIARTL ITC LT AXISBANK
+    KOTAKBANK HINDUNILVR BAJFINANCE MARUTI SUNPHARMA TATAMOTORS TATASTEEL
+    NTPC POWERGRID ONGC COALINDIA M&M ULTRACEMCO TITAN JSWSTEEL ADANIENT
+    ADANIPORTS HCLTECH WIPRO TECHM ASIANPAINT NESTLEIND INDUSINDBK BAJAJFINSV
+    GRASIM EICHERMOT DIVISLAB DRREDDY CIPLA APOLLOHOSP SBILIFE HDFCLIFE
+    TATACONSUM BEL TRENT SHRIRAMFIN JIOFIN LTIM HEROMOTOCO BPCL BRITANNIA
+    HINDALCO IOC UPL ADANIGREEN ADANIPOWER CHOLAFIN DLF PERSISTENT ICICIPRULI
+    AMBUJACEM PIDILITIND GODREJCP DABUR INDIGO NAUKRI IRCTC ZOMATO PAYTM
+    TATAPOWER PFC RECLTD CANBK UNIONBANK BANKBARODA IDFCFIRSTB FEDERALBNK
+    BANDHANBNK YESBANK SUZLON VEDL SAIL NMDC BHEL HAL BOSCHLTD MOTHERSON
+    TVSMOTOR BAJAJ-AUTO CONCOR GAIL PETRONET LUPIN AUROPHARMA MAXHEALTH
+    LALPATHLAB SRF INDUSTOWER IDEA PNB MUTHOOTFIN MANAPPURAM ASTRAL POLYCAB
+    CUMMINSIND SIEMENS ABB HAVELLS VOLTAS PAGEIND COLPAL MARICO TATACHEM PIIND
+    LICI SBICARD RBLBANK AUBANK JINDALSTEL BANKINDIA IREDA RVNL IRFC NHPC OIL
+    MGL GMRINFRA MCX
+    """.split()
+)
+_BSE_FALLBACK_SYMBOLS = (
+    "MRF", "SUZLON", "TATAELXSI", "HINDCOPPER",
+    "JUBLFOOD", "TRIDENT", "CROMPTON", "BATAINDIA", "ZEEL", "RECLTD",
+    "INDHOTEL", "VOLTAS", "BSE", "MCX", "CANBK", "PNB", "NMDC", "SAIL",
+)
+_INDIA_INDEXES = (
+    ("NIFTY", "NSE", "^NSEI", "Nifty 50"),
+    ("BANKNIFTY", "NSE", "^NSEBANK", "Nifty Bank"),
+    ("FINNIFTY", "NSE", "^CNXFINANCE", "Nifty Financial Services"),
+    ("MIDCPNIFTY", "NSE", "^NSEMDCP50", "Nifty Midcap Select"),
+    ("SENSEX", "BSE", "^BSESN", "BSE Sensex"),
+    ("BANKEX", "BSE", "^BSEBANK", "BSE Bankex"),
+)
+_CRYPTO_FALLBACK_SYMBOLS = tuple(
+    """
+    BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT DOGEUSDT ADAUSDT TRXUSDT
+    AVAXUSDT LINKUSDT DOTUSDT BCHUSDT LTCUSDT UNIUSDT NEARUSDT APTUSDT
+    ICPUSDT FILUSDT ETCUSDT XLMUSDT ATOMUSDT INJUSDT SUIUSDT ARBUSDT
+    OPUSDT TIAUSDT FETUSDT RENDERUSDT AAVEUSDT MKRUSDT PEPEUSDT SHIBUSDT
+    TONUSDT XMRUSDT HBARUSDT VETUSDT ALGOUSDT EOSUSDT SEIUSDT IMXUSDT
+    GRTUSDT QNTUSDT RUNEUSDT MANAUSDT SANDUSDT AXSUSDT CRVUSDT LDOUSDT
+    PENDLEUSDT WLDUSDT JUPUSDT PYTHUSDT
+    """.split()
+)
+
+
+def _fallback_india_universe(max_items: int | None) -> list[dict]:
+    items = [
+        {
+            "symbol": symbol,
+            "exchange": "NSE",
+            "name": symbol,
+            "price": 0.0,
+            "change_pct": 0.0,
+            "volume": 0.0,
+            "rvol": None,
+            "atr": None,
+            "sector": "Liquid NSE candidate",
+            "high": 0.0,
+            "low": 0.0,
+            "eligible": True,
+            "data_source": "STATIC_CANDIDATE_QUEUE",
+        }
+        for symbol in dict.fromkeys(_NSE_FALLBACK_SYMBOLS)
+    ]
+    items.extend(
+        {
+            "symbol": symbol,
+            "exchange": "BSE",
+            "name": symbol,
+            "price": 0.0,
+            "change_pct": 0.0,
+            "volume": 0.0,
+            "rvol": None,
+            "atr": None,
+            "sector": "Liquid BSE candidate",
+            "high": 0.0,
+            "low": 0.0,
+            "eligible": True,
+            "data_source": "STATIC_CANDIDATE_QUEUE",
+        }
+        for symbol in _BSE_FALLBACK_SYMBOLS
+    )
+    for symbol, exchange, yahoo_symbol, name in _INDIA_INDEXES:
+        items.append({
+            "symbol": symbol,
+            "exchange": exchange,
+            "name": name,
+            "yahoo_symbol": yahoo_symbol,
+            "price": 0.0,
+            "change_pct": 0.0,
+            "volume": 0.0,
+            "rvol": None,
+            "atr": None,
+            "sector": "Index",
+            "high": 0.0,
+            "low": 0.0,
+            "eligible": True,
+            "asset_class": "index",
+            "data_source": "STATIC_CANDIDATE_QUEUE",
+        })
+    return items if max_items is None else items[:max_items]
+
+
+def _fallback_crypto_universe(limit: int | None) -> list[dict]:
+    items = [
+        {
+            "symbol": symbol,
+            "exchange": "COINDCX",
+            "price": 0.0,
+            "high": 0.0,
+            "low": 0.0,
+            "change_pct": 0.0,
+            "volume": 0.0,
+            "turnover": 0.0,
+            "eligible": True,
+            "data_source": "STATIC_CANDIDATE_QUEUE",
+        }
+        for symbol in _CRYPTO_FALLBACK_SYMBOLS
+    ]
+    return items if limit is None else items[:limit]
 
 
 class UniverseScanner:
@@ -28,84 +149,95 @@ class UniverseScanner:
         all_items: list[dict] = []
         seen_instruments: set[tuple[str, str]] = set()
         provider_total: int | None = None
-        async with aiohttp.ClientSession() as session:
-            chunk = 500
-            start = 0
-            while max_items is None or start < max_items:
-                end = start + chunk
-                if max_items is not None:
-                    end = min(end, max_items)
-                payload = {
-                    "filter": [{"left": "exchange", "operation": "in_range", "right": ["NSE", "BSE"]}],
-                    "options": {"lang": "en"},
-                    "markets": ["india"],
-                    "symbols": {"query": {"types": ["stock"]}, "tickers": []},
-                    "columns": [
-                        "name", "description", "exchange", "close", "change", "volume",
-                        "relative_volume_10d_calc", "ATR", "RSI", "EMA20", "EMA50",
-                        "sector", "high", "low"
-                    ],
-                    "sort": {"sortBy": "volume", "sortOrder": "desc"},
-                    "range": [start, end - 1],
-                }
-                async with session.post(
-                    "https://scanner.tradingview.com/india/scan",
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as response:
-                    if response.status != 200:
-                        raise RuntimeError(
-                            f"TradingView scanner returned HTTP {response.status}"
-                        )
-                    data = await response.json()
-                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                    raise ValueError("TradingView returned an invalid scanner response")
-                try:
-                    advertised_total = int(data.get("totalCount"))
-                except (TypeError, ValueError):
-                    advertised_total = 0
-                if advertised_total > 0:
-                    provider_total = advertised_total
-                rows = data["data"]
-                if not rows:
-                    break
-                page_added = 0
-                for row in rows:
-                    values = row.get("d", [])
-                    if len(values) < 14:
-                        continue
-                    ticker = str(row.get("s", "")).upper()
-                    exchange = str(values[2] or ("BSE" if ticker.startswith("BSE:") else "NSE")).upper()
-                    symbol = str(values[0] or ticker.split(":")[-1]).upper()
-                    key = (exchange, symbol)
-                    if key in seen_instruments:
-                        continue
-                    seen_instruments.add(key)
-                    page_added += 1
-                    price = float(values[3] or 0)
-                    volume = float(values[5] or 0)
-                    all_items.append({
-                        "symbol": symbol,
-                        "exchange": exchange,
-                        "name": str(values[1] or symbol),
-                        "price": price,
-                        "change_pct": float(values[4] or 0),
-                        "volume": volume,
-                        "rvol": values[6],
-                        "atr": values[7],
-                        "rsi": values[8],
-                        "sector": str(values[11] or "Unclassified"),
-                        "high": float(values[12] or price),
-                        "low": float(values[13] or price),
-                    })
-                start = end
-                if page_added == 0:
-                    break
-                if provider_total is not None and start >= provider_total:
-                    break
-                if provider_total is None and len(rows) < chunk:
-                    break
+        try:
+            async with aiohttp.ClientSession() as session:
+                chunk = 500
+                start = 0
+                while max_items is None or start < max_items:
+                    end = start + chunk
+                    if max_items is not None:
+                        end = min(end, max_items)
+                    payload = {
+                        "filter": [{"left": "exchange", "operation": "in_range", "right": ["NSE", "BSE"]}],
+                        "options": {"lang": "en"},
+                        "markets": ["india"],
+                        "symbols": {"query": {"types": ["stock"]}, "tickers": []},
+                        "columns": [
+                            "name", "description", "exchange", "close", "change", "volume",
+                            "relative_volume_10d_calc", "ATR", "RSI", "EMA20", "EMA50",
+                            "sector", "high", "low"
+                        ],
+                        "sort": {"sortBy": "volume", "sortOrder": "desc"},
+                        "range": [start, end - 1],
+                    }
+                    async with session.post(
+                        "https://scanner.tradingview.com/india/scan",
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as response:
+                        if response.status != 200:
+                            raise RuntimeError(
+                                f"TradingView scanner returned HTTP {response.status}"
+                            )
+                        data = await response.json()
+                    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                        raise ValueError("TradingView returned an invalid scanner response")
+                    try:
+                        advertised_total = int(data.get("totalCount"))
+                    except (TypeError, ValueError):
+                        advertised_total = 0
+                    if advertised_total > 0:
+                        provider_total = advertised_total
+                    rows = data["data"]
+                    if not rows:
+                        break
+                    page_added = 0
+                    for row in rows:
+                        values = row.get("d", [])
+                        if len(values) < 14:
+                            continue
+                        ticker = str(row.get("s", "")).upper()
+                        exchange = str(values[2] or ("BSE" if ticker.startswith("BSE:") else "NSE")).upper()
+                        symbol = str(values[0] or ticker.split(":")[-1]).upper()
+                        key = (exchange, symbol)
+                        if key in seen_instruments:
+                            continue
+                        seen_instruments.add(key)
+                        page_added += 1
+                        price = float(values[3] or 0)
+                        volume = float(values[5] or 0)
+                        all_items.append({
+                            "symbol": symbol,
+                            "exchange": exchange,
+                            "name": str(values[1] or symbol),
+                            "price": price,
+                            "change_pct": float(values[4] or 0),
+                            "volume": volume,
+                            "rvol": values[6],
+                            "atr": values[7],
+                            "rsi": values[8],
+                            "sector": str(values[11] or "Unclassified"),
+                            "high": float(values[12] or price),
+                            "low": float(values[13] or price),
+                        })
+                    start = end
+                    if page_added == 0:
+                        break
+                    if provider_total is not None and start >= provider_total:
+                        break
+                    if provider_total is None and len(rows) < chunk:
+                        break
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
+            logger.warning(
+                "TradingView India scan unavailable; using seeded candidate universe: %s",
+                type(exc).__name__,
+            )
+            all_items = _fallback_india_universe(max_items)
+        if not all_items:
+            all_items = _fallback_india_universe(max_items)
         for item in all_items:
+            if item.get("data_source") == "STATIC_CANDIDATE_QUEUE":
+                continue
             if item["price"] <= 0 or item["volume"] < 25000:
                 item["eligible"] = False
                 item["skip_reason"] = "INVALID_PRICE_OR_LIQUIDITY"
@@ -140,10 +272,14 @@ class UniverseScanner:
             self._universe_cache[cache_key] = (time.monotonic(), universe)
             return [dict(item) for item in universe]
 
-        message = "Crypto market data unavailable from Binance, CoinGecko, and Coinpaprika"
-        if last_error:
-            raise RuntimeError(message) from last_error
-        raise RuntimeError(message)
+        logger.warning(
+            "All public crypto ticker providers failed; using seeded candidate universe: %s",
+            type(last_error).__name__ if last_error else "empty provider responses",
+        )
+        universe = _fallback_crypto_universe(limit)
+        self._universe_cache[cache_key] = (time.monotonic(), universe)
+        gc.collect()
+        return [dict(item) for item in universe]
 
     async def scan_crypto_binance(self, limit: int | None = None) -> list[dict]:
         return await self.scan_crypto(limit)

@@ -77,6 +77,7 @@ class AutoTradeExecutionLogEntry(BaseModel):
 
 
 AUTOMATION_SETTINGS_TTL_SECONDS = 30 * 24 * 60 * 60
+AUTOMATION_SETTINGS_PERSIST_TIMEOUT_SECONDS = 2
 
 
 def _settings_cache_key(subject: str) -> str:
@@ -88,6 +89,99 @@ def _hub(request: Request) -> OpportunityHub:
     if hub is None:
         raise HTTPException(status_code=503, detail="Opportunity service is unavailable")
     return hub
+
+
+async def _persist_automation_settings(
+    request: Request,
+    subject: str,
+    revision: int,
+) -> None:
+    state = request.app.state
+    locks = getattr(state, "automation_settings_persist_locks", None)
+    if locks is None:
+        locks = {}
+        state.automation_settings_persist_locks = locks
+    lock = locks.setdefault(subject, asyncio.Lock())
+
+    async with lock:
+        settings = await _hub(request).get_settings(subject)
+        database = state.database
+        persisted = False
+        if database.enabled:
+            try:
+                record = await asyncio.wait_for(
+                    database.get_user_preferences(subject),
+                    timeout=AUTOMATION_SETTINGS_PERSIST_TIMEOUT_SECONDS,
+                )
+                preferences = dict(record.preferences or {}) if record else {}
+                preferences["automation"] = settings
+                result = await asyncio.wait_for(
+                    database.upsert_user_preferences(subject, preferences),
+                    timeout=AUTOMATION_SETTINGS_PERSIST_TIMEOUT_SECONDS,
+                )
+                persisted = bool(result.primary_applied or result.backup_applied)
+                if not persisted:
+                    logger.warning("Automation settings were not persisted to the database")
+            except (RuntimeError, SQLAlchemyError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning(
+                    "Could not persist automation settings in database: %s",
+                    type(exc).__name__,
+                )
+
+        redis = getattr(state, "redis", None)
+        if not persisted and redis and redis.enabled:
+            try:
+                await asyncio.wait_for(
+                    redis.set_json(
+                        _settings_cache_key(subject),
+                        settings,
+                        ttl_seconds=AUTOMATION_SETTINGS_TTL_SECONDS,
+                    ),
+                    timeout=AUTOMATION_SETTINGS_PERSIST_TIMEOUT_SECONDS,
+                )
+                persisted = True
+            except (RedisError, ValueError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning(
+                    "Could not persist automation settings in Redis: %s",
+                    type(exc).__name__,
+                )
+
+        fallback_subjects = getattr(state, "automation_settings_memory_fallback", set())
+        revisions = getattr(state, "automation_settings_revisions", {})
+        if persisted and revisions.get(subject) == revision:
+            fallback_subjects.discard(subject)
+        else:
+            fallback_subjects.add(subject)
+        state.automation_settings_memory_fallback = fallback_subjects
+
+
+def _finish_automation_settings_persist(task: asyncio.Task, tasks: set[asyncio.Task]) -> None:
+    tasks.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error(
+            "Unexpected automation settings persistence failure: %s",
+            type(error).__name__,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+def _schedule_automation_settings_persist(request: Request, subject: str) -> None:
+    state = request.app.state
+    tasks = getattr(state, "automation_settings_persist_tasks", None)
+    if tasks is None:
+        tasks = set()
+        state.automation_settings_persist_tasks = tasks
+    revisions = getattr(state, "automation_settings_revisions", None)
+    if revisions is None:
+        revisions = {}
+        state.automation_settings_revisions = revisions
+    revision = revisions.get(subject, 0) + 1
+    revisions[subject] = revision
+    task = asyncio.create_task(
+        _persist_automation_settings(request, subject, revision)
+    )
+    tasks.add(task)
+    task.add_done_callback(lambda completed: _finish_automation_settings_persist(completed, tasks))
 
 
 def _crypto_base_signal(features: dict) -> tuple[str, float]:
@@ -199,8 +293,41 @@ async def update_automation_settings(
     request: Request,
     subject: str = Depends(current_subject),
 ) -> dict:
-    settings = await _load_persisted_settings(request, subject)
     updates = payload.model_dump(exclude_none=True)
+    toggle_only = bool(updates) and set(updates).issubset(
+        {"crypto_enabled", "india_enabled"}
+    )
+    if toggle_only:
+        settings = await _hub(request).get_settings(subject)
+        settings.update(updates)
+        await _hub(request).set_settings(subject, settings)
+        fallback_subjects = getattr(
+            request.app.state, "automation_settings_memory_fallback", set()
+        )
+        fallback_subjects.add(subject)
+        request.app.state.automation_settings_memory_fallback = fallback_subjects
+        _schedule_automation_settings_persist(request, subject)
+        response_settings = {
+            **settings,
+            "cryptoEnabled": bool(settings.get("crypto_enabled")),
+            "indiaEnabled": bool(settings.get("india_enabled")),
+            "liveTradingEnabled": False,
+        }
+        database = request.app.state.database
+        redis = getattr(request.app.state, "redis", None)
+        persistence = (
+            "pending"
+            if database.enabled or (redis and redis.enabled)
+            else "memory"
+        )
+        return {
+            "success": True,
+            "automation": response_settings,
+            "status": response_settings,
+            "persistence": persistence,
+        }
+
+    settings = await _load_persisted_settings(request, subject)
     # Check which markets are being enabled BEFORE popping
     enabling_crypto = updates.get("crypto_enabled") is True
     enabling_india = updates.get("india_enabled") is True
@@ -612,6 +739,7 @@ async def scan_for_opportunities(
         }
 
     shoonya: ShoonyaAdapter | None = None
+    scanned_count = 0
     if payload.market == "INDIA":
         shoonya = ShoonyaAdapter(redis=getattr(request.app.state, "redis", None))
         try:
@@ -625,6 +753,7 @@ async def scan_for_opportunities(
                 "blocked": {"SHOONYA_FEED_UNAVAILABLE": 1},
             }
         universe = await scanner.scan_india_tradingview(None)
+        scanned_count = len(universe)
         index_candidates = [
             {
                 "symbol": symbol,
@@ -653,6 +782,7 @@ async def scan_for_opportunities(
                 status_code=503,
                 detail="Crypto market data sources are unavailable",
             ) from exc
+        scanned_count = len(universe)
         candidates = sorted(
             (item for item in universe if item.get("eligible")),
             key=lambda item: float(item.get("turnover") or 0),
@@ -1186,6 +1316,8 @@ async def scan_for_opportunities(
     await asyncio.gather(*(evaluate(item) for item in candidates))
     return {
         "success": True,
+        "scanned_count": scanned_count,
+        "candidate_count": len(candidates),
         "evaluated": len(reports),
         "reports": reports,
         "opportunities": published,

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -11,6 +13,7 @@ from ..brokers.shoonya import ShoonyaAdapter
 
 logger = logging.getLogger(__name__)
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _FALLBACK_INSTRUMENTS = (
     ("NIFTY", "NSE", "Nifty 50", "NIFTY", "", "index"),
     ("BANKNIFTY", "NSE", "Nifty Bank", "BANKNIFTY", "", "index"),
@@ -30,30 +33,215 @@ _INDEX_YAHOO_SYMBOLS = {
     "BANKNIFTY": "^NSEBANK",
     "SENSEX": "^BSESN",
 }
+_SCRIP_EXCHANGES = ("NSE", "BSE", "NFO", "BFO")
+_BATCH_SIZE = 1000
 
 
-def _value(lowered: dict[str, Any], *names: str) -> str:
-    for name in names:
-        value = lowered.get(name.lower())
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    return ""
+def _connection(db_path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(db_path, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.execute("PRAGMA cache_size=-4096")
+    connection.execute("PRAGMA temp_store=FILE")
+    connection.execute("PRAGMA mmap_size=0")
+    return connection
+
+
+def _upsert_records(
+    db_path: Path,
+    records: list[tuple[str, str, str, str, str, str]],
+) -> None:
+    if not records:
+        return
+    values = [
+        (exchange, symbol, name, underlying, token, kind)
+        for symbol, exchange, name, underlying, token, kind in records
+    ]
+    with _connection(db_path) as connection:
+        connection.executemany(
+            """
+            INSERT INTO instruments(exchange, symbol, name, underlying, token, kind)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(exchange, symbol) DO UPDATE SET
+                name=excluded.name,
+                underlying=excluded.underlying,
+                token=excluded.token,
+                kind=excluded.kind
+            """,
+            values,
+        )
+
+
+def _scrip_batch_records(
+    exchange: str,
+    rows: list[dict[str, Any]],
+) -> list[tuple[str, str, str, str, str, str]]:
+    records = []
+    for row in rows:
+        fields = {str(key).strip().lower(): value for key, value in row.items()}
+        symbol = str(
+            fields.get("tradingsymbol")
+            or fields.get("tsym")
+            or fields.get("symbol")
+            or ""
+        ).strip().upper()
+        if not symbol:
+            continue
+        underlying = str(
+            fields.get("symbol")
+            or fields.get("underlying")
+            or fields.get("tradingsymbol")
+            or symbol
+        ).strip().upper()
+        name = str(
+            fields.get("companyname")
+            or fields.get("name")
+            or fields.get("description")
+            or underlying
+            or symbol
+        ).strip()
+        kind = "fno" if exchange in {"NFO", "BFO"} else (
+            "index" if str(fields.get("instrument") or "").upper() == "INDEX" else "indian"
+        )
+        records.append((
+            symbol,
+            exchange,
+            name,
+            underlying or symbol,
+            str(fields.get("token") or fields.get("instrument_token") or ""),
+            kind,
+        ))
+    return records
+
+
+def _upsert_scrip_batch(
+    db_path: Path,
+    exchange: str,
+    rows: list[dict[str, Any]],
+) -> int:
+    records = _scrip_batch_records(exchange, rows)
+    _upsert_records(db_path, records)
+    return len({record[0] for record in records})
+
+
+def _upsert_crypto_rows(
+    db_path: Path,
+    provider: str,
+    rows: list[dict[str, Any]],
+) -> int:
+    count = 0
+    batch: list[tuple[str, str, str, str, str, str]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if provider == "BINANCE":
+            symbol = str(row.get("symbol") or "").upper()
+            base = str(row.get("baseAsset") or "").upper()
+            quote = str(row.get("quoteAsset") or "").upper()
+        else:
+            symbol = str(
+                row.get("market")
+                or row.get("symbol")
+                or row.get("pair")
+                or ""
+            ).upper().replace("B-", "").replace("-", "").replace("_", "")
+            base = str(row.get("base_currency_short_name") or "").upper()
+            quote = str(row.get("target_currency_short_name") or "").upper()
+        if not symbol:
+            continue
+        name = f"{base} / {quote}".strip(" /") or symbol
+        batch.append((symbol, provider, name, symbol, "", "crypto"))
+        seen.add(symbol)
+        if len(batch) >= _BATCH_SIZE:
+            _upsert_records(db_path, batch)
+            count += len({record[0] for record in batch})
+            batch.clear()
+    if batch:
+        _upsert_records(db_path, batch)
+        count += len({record[0] for record in batch})
+    return len(seen) if seen else count
 
 
 class InstrumentCatalogue:
-    """Cached compact index for public broker and crypto exchange catalogues."""
+    """SQLite-backed searchable index for broker and exchange instrument masters."""
 
     TTL_SECONDS = 900
     BINANCE_INFO_URL = "https://data-api.binance.vision/api/v3/exchangeInfo"
     COINDCX_MARKETS_URL = "https://api.coindcx.com/exchange/v1/markets_details"
 
-    def __init__(self) -> None:
-        self._records = list(dict.fromkeys(_FALLBACK_INSTRUMENTS))
-        self._counts: dict[str, int] = {"fallback": len(self._records)}
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else _PROJECT_ROOT / "data" / "catalogue.sqlite"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = self._initialize_database()
         self._status = "seed"
         self._loaded_at = 0.0
         self._lock = asyncio.Lock()
         self._refresh_task: asyncio.Task | None = None
+
+    def _initialize_database(self) -> bool:
+        with _connection(self.db_path) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS instruments (
+                    id INTEGER PRIMARY KEY,
+                    exchange TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    underlying TEXT NOT NULL,
+                    token TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    UNIQUE(exchange, symbol)
+                );
+                CREATE INDEX IF NOT EXISTS idx_instruments_symbol
+                    ON instruments(symbol);
+                CREATE INDEX IF NOT EXISTS idx_instruments_name
+                    ON instruments(name);
+                """
+            )
+            fts_enabled = True
+            try:
+                connection.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS instruments_fts USING fts5(
+                        symbol, name, underlying,
+                        content='instruments',
+                        content_rowid='id',
+                        tokenize='trigram'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS instruments_ai AFTER INSERT ON instruments BEGIN
+                        INSERT INTO instruments_fts(rowid, symbol, name, underlying)
+                        VALUES (new.id, new.symbol, new.name, new.underlying);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS instruments_ad AFTER DELETE ON instruments BEGIN
+                        INSERT INTO instruments_fts(instruments_fts, rowid, symbol, name, underlying)
+                        VALUES ('delete', old.id, old.symbol, old.name, old.underlying);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS instruments_au AFTER UPDATE ON instruments BEGIN
+                        INSERT INTO instruments_fts(instruments_fts, rowid, symbol, name, underlying)
+                        VALUES ('delete', old.id, old.symbol, old.name, old.underlying);
+                        INSERT INTO instruments_fts(rowid, symbol, name, underlying)
+                        VALUES (new.id, new.symbol, new.name, new.underlying);
+                    END;
+                    """
+                )
+                indexed = connection.execute(
+                    "SELECT COUNT(*) FROM instruments_fts"
+                ).fetchone()[0]
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM instruments"
+                ).fetchone()[0]
+                if total and not indexed:
+                    connection.execute(
+                        "INSERT INTO instruments_fts(instruments_fts) VALUES ('rebuild')"
+                    )
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "SQLite trigram search is unavailable; using indexed catalogue fallback: %s",
+                    type(exc).__name__,
+                )
+                fts_enabled = False
+        _upsert_records(self.db_path, list(_FALLBACK_INSTRUMENTS))
+        return fts_enabled
 
     def start_background_refresh(self) -> asyncio.Task | None:
         if self._refresh_task is None or self._refresh_task.done():
@@ -61,54 +249,36 @@ class InstrumentCatalogue:
         return self._refresh_task
 
     async def _load(self, *, refresh: bool = False) -> None:
-        if not refresh and self._records and time.monotonic() - self._loaded_at < self.TTL_SECONDS:
+        if not refresh and time.monotonic() - self._loaded_at < self.TTL_SECONDS:
             return
         async with self._lock:
-            if not refresh and self._records and time.monotonic() - self._loaded_at < self.TTL_SECONDS:
+            if not refresh and time.monotonic() - self._loaded_at < self.TTL_SECONDS:
                 return
 
             shoonya = ShoonyaAdapter()
-            exchanges = ("NSE", "BSE", "NFO", "BFO")
-            records: dict[tuple[str, str], tuple[str, str, str, str, str, str]] = {
-                (row[1], row[0]): row for row in _FALLBACK_INSTRUMENTS
-            }
             counts: dict[str, int] = {}
-            errors = []
-            for exchange in exchanges:
+            errors: list[str] = []
+            for exchange in _SCRIP_EXCHANGES:
+                count = 0
                 try:
-                    rows = await shoonya.get_scrip_master(
-                        exchange, refresh=refresh, cache=False
-                    )
-                except (httpx.HTTPError, RuntimeError, ValueError, OSError, TimeoutError) as exc:
+                    async for batch in shoonya.iter_scrip_master_batches(
+                        exchange,
+                        batch_size=_BATCH_SIZE,
+                    ):
+                        count += await asyncio.to_thread(
+                            _upsert_scrip_batch,
+                            self.db_path,
+                            exchange,
+                            batch,
+                        )
+                except (httpx.HTTPError, RuntimeError, ValueError, OSError, TimeoutError, sqlite3.Error) as exc:
                     errors.append(exchange)
-                    logger.warning("Could not load %s scrip master: %s", exchange, type(exc).__name__)
-                    continue
-                exchange_count = 0
-                exchange_seen: set[str] = set()
-                for row in rows:
-                    fields = {
-                        str(key).strip().lower(): value
-                        for key, value in row.items()
-                    }
-                    token = _value(fields, "Token", "instrument_token")
-                    symbol = _value(fields, "TradingSymbol", "tsym", "Symbol", "symbol").upper()
-                    underlying = _value(fields, "Symbol", "underlying", "Underlying").upper()
-                    if not symbol:
-                        continue
-                    name = _value(fields, "CompanyName", "Name", "description") or underlying or symbol
-                    kind = "fno" if exchange in {"NFO", "BFO"} else (
-                        "index" if _value(fields, "Instrument").upper() == "INDEX" else "indian"
+                    logger.warning(
+                        "Could not load %s scrip master: %s",
+                        exchange,
+                        type(exc).__name__,
                     )
-                    record = (
-                        symbol, exchange, name, underlying or symbol, token, kind,
-                    )
-                    key = (exchange, symbol)
-                    if symbol not in exchange_seen:
-                        exchange_count += 1
-                        exchange_seen.add(symbol)
-                    records[key] = record
-                counts[exchange] = exchange_count
-                del rows
+                counts[exchange] = count
 
             results = await asyncio.gather(
                 self._load_binance(),
@@ -118,47 +288,34 @@ class InstrumentCatalogue:
             for provider, result in zip(("BINANCE", "COINDCX"), results):
                 if isinstance(result, BaseException):
                     errors.append(provider)
-                    logger.warning("Could not load %s market catalogue: %s", provider, type(result).__name__)
+                    logger.warning(
+                        "Could not load %s market catalogue: %s",
+                        provider,
+                        type(result).__name__,
+                    )
                     continue
-                provider_count = 0
-                provider_seen: set[str] = set()
-                for row in result:
-                    if provider == "BINANCE":
-                        symbol = str(row.get("symbol") or "").upper()
-                        if not symbol:
-                            continue
-                        base = str(row.get("baseAsset") or "").upper()
-                        quote = str(row.get("quoteAsset") or "").upper()
-                        name = f"{base} / {quote}".strip(" /") or symbol
-                    else:
-                        symbol = str(
-                            row.get("market")
-                            or row.get("symbol")
-                            or row.get("pair")
-                            or ""
-                        ).upper().replace("B-", "").replace("-", "").replace("_", "")
-                        if not symbol:
-                            continue
-                        base = str(row.get("base_currency_short_name") or "").upper()
-                        quote = str(row.get("target_currency_short_name") or "").upper()
-                        name = f"{base} / {quote}".strip(" /") or symbol
-                    record = (symbol, provider, name, symbol, "", "crypto")
-                    key = (provider, symbol)
-                    if symbol not in provider_seen:
-                        provider_count += 1
-                        provider_seen.add(symbol)
-                    records[key] = record
-                counts[provider] = provider_count
+                try:
+                    counts[provider] = await asyncio.to_thread(
+                        _upsert_crypto_rows,
+                        self.db_path,
+                        provider,
+                        result,
+                    )
+                except sqlite3.Error as exc:
+                    errors.append(provider)
+                    logger.warning(
+                        "Could not store %s market catalogue: %s",
+                        provider,
+                        type(exc).__name__,
+                    )
 
-            if not any(counts.values()):
-                counts = {"fallback": len(records)}
-                status = "fallback"
-            else:
-                status = "complete" if not errors else "partial"
-
-            self._records = list(records.values())
-            self._counts = counts
-            self._status = status
+            stored_counts = await asyncio.to_thread(self._read_counts)
+            self._counts = stored_counts
+            self._status = (
+                "fallback" if not any(counts.values())
+                else "partial" if errors
+                else "complete"
+            )
             self._loaded_at = time.monotonic()
 
     async def _load_binance(self) -> list[dict[str, Any]]:
@@ -169,10 +326,7 @@ class InstrumentCatalogue:
         symbols = payload.get("symbols") if isinstance(payload, dict) else None
         if not isinstance(symbols, list):
             raise ValueError("Binance exchange information is invalid")
-        return [
-            row for row in symbols
-            if isinstance(row, dict) and row.get("symbol")
-        ]
+        return [row for row in symbols if isinstance(row, dict) and row.get("symbol")]
 
     async def _load_coindcx(self) -> list[dict[str, Any]]:
         async with httpx.AsyncClient(timeout=httpx.Timeout(12)) as client:
@@ -183,6 +337,169 @@ class InstrumentCatalogue:
             raise ValueError("CoinDCX markets response is invalid")
         return [row for row in payload if isinstance(row, dict)]
 
+    def _read_counts(self) -> dict[str, int]:
+        with _connection(self.db_path) as connection:
+            counts = {
+                row["exchange"]: row["count"]
+                for row in connection.execute(
+                    "SELECT exchange, COUNT(*) AS count FROM instruments GROUP BY exchange"
+                )
+            }
+        return {
+            exchange: counts.get(exchange, 0)
+            for exchange in (*_SCRIP_EXCHANGES, "BINANCE", "COINDCX")
+        }
+
+    def _search_sync(
+        self,
+        needle: str,
+        exchange: str,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        with _connection(self.db_path) as connection:
+            clauses = []
+            parameters: list[Any] = []
+            use_fts = self._fts_enabled and len(needle) >= 3
+            if use_fts:
+                clauses.append("instruments_fts MATCH ?")
+                parameters.append('"' + needle.replace('"', '""') + '"')
+            else:
+                pattern = f"%{needle}%"
+                clauses.append("(i.symbol LIKE ? OR i.name LIKE ? OR i.underlying LIKE ?)")
+                parameters.extend((pattern, pattern, pattern))
+            if exchange != "ALL":
+                clauses.append("i.exchange = ?")
+                parameters.append(exchange)
+            where = " AND ".join(clauses)
+            source = (
+                "instruments i JOIN instruments_fts ON i.id = instruments_fts.rowid"
+                if use_fts
+                else "instruments i"
+            )
+            try:
+                total = connection.execute(
+                    f"SELECT COUNT(*) FROM {source} WHERE {where}",
+                    parameters,
+                ).fetchone()[0]
+                rows = connection.execute(
+                    f"""
+                    SELECT i.symbol, i.exchange, i.name, i.token, i.kind
+                    FROM {source}
+                    WHERE {where}
+                    ORDER BY CASE WHEN i.symbol = ? THEN 0
+                                  WHEN i.symbol LIKE ? THEN 1 ELSE 2 END,
+                             i.symbol
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*parameters, needle.upper(), f"{needle.upper()}%", page_size, (page - 1) * page_size],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                if not use_fts:
+                    raise
+                return self._search_like(connection, needle, exchange, page, page_size)
+
+            counts = {
+                row["exchange"]: row["count"]
+                for row in connection.execute(
+                    "SELECT exchange, COUNT(*) AS count FROM instruments GROUP BY exchange"
+                )
+            }
+            counts = {
+                exchange: counts.get(exchange, 0)
+                for exchange in (*_SCRIP_EXCHANGES, "BINANCE", "COINDCX")
+            }
+            catalogue_size = connection.execute(
+                "SELECT COUNT(*) FROM instruments"
+            ).fetchone()[0]
+        return {
+            "success": True,
+            "items": [self._format_result(row) for row in rows],
+            "totalMatches": total,
+            "totalPages": max(1, (total + page_size - 1) // page_size),
+            "page": page,
+            "pageSize": page_size,
+            "catalogueSize": catalogue_size,
+            "catalogueCounts": counts,
+            "catalogueStatus": self._status,
+        }
+
+    def _search_like(
+        self,
+        connection: sqlite3.Connection,
+        needle: str,
+        exchange: str,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        pattern = f"%{needle}%"
+        clauses = ["(i.symbol LIKE ? OR i.name LIKE ? OR i.underlying LIKE ?)"]
+        parameters: list[Any] = [pattern, pattern, pattern]
+        if exchange != "ALL":
+            clauses.append("i.exchange = ?")
+            parameters.append(exchange)
+        where = " AND ".join(clauses)
+        total = connection.execute(
+            f"SELECT COUNT(*) FROM instruments i WHERE {where}",
+            parameters,
+        ).fetchone()[0]
+        rows = connection.execute(
+            f"""
+            SELECT i.symbol, i.exchange, i.name, i.token, i.kind
+            FROM instruments i
+            WHERE {where}
+            ORDER BY CASE WHEN i.symbol = ? THEN 0
+                          WHEN i.symbol LIKE ? THEN 1 ELSE 2 END,
+                     i.symbol
+            LIMIT ? OFFSET ?
+            """,
+            [*parameters, needle.upper(), f"{needle.upper()}%", page_size, (page - 1) * page_size],
+        ).fetchall()
+        counts = {
+            row["exchange"]: row["count"]
+            for row in connection.execute(
+                "SELECT exchange, COUNT(*) AS count FROM instruments GROUP BY exchange"
+            )
+        }
+        counts = {
+            exchange: counts.get(exchange, 0)
+            for exchange in (*_SCRIP_EXCHANGES, "BINANCE", "COINDCX")
+        }
+        catalogue_size = connection.execute(
+            "SELECT COUNT(*) FROM instruments"
+        ).fetchone()[0]
+        return {
+            "success": True,
+            "items": [self._format_result(row) for row in rows],
+            "totalMatches": total,
+            "totalPages": max(1, (total + page_size - 1) // page_size),
+            "page": page,
+            "pageSize": page_size,
+            "catalogueSize": catalogue_size,
+            "catalogueCounts": counts,
+            "catalogueStatus": self._status,
+        }
+
+    @staticmethod
+    def _format_result(row: sqlite3.Row) -> dict[str, Any]:
+        symbol = row["symbol"]
+        exchange = row["exchange"]
+        return {
+            "symbol": f"{exchange}:{symbol}",
+            "orderKey": symbol,
+            "exchange": exchange,
+            "yahooSymbol": (
+                _INDEX_YAHOO_SYMBOLS[symbol]
+                if row["kind"] == "index" and symbol in _INDEX_YAHOO_SYMBOLS
+                else f"{symbol}.BO" if exchange in {"BSE", "BFO"}
+                else f"{symbol}.NS" if exchange in {"NSE", "NFO"}
+                else ""
+            ),
+            "name": row["name"],
+            "token": row["token"],
+            "category": row["kind"],
+        }
+
     async def search(
         self,
         query: str,
@@ -192,67 +509,26 @@ class InstrumentCatalogue:
         page_size: int = 50,
     ) -> dict[str, Any]:
         needle = query.strip().casefold()
-        target = exchange.upper()
-        seed_match = any(
-            needle in value.casefold()
-            and (target == "ALL" or row[1] == target)
-            for row in _FALLBACK_INSTRUMENTS
-            for value in (row[0], row[2], row[3], row[1])
-        )
-        if self._status == "seed" and seed_match:
+        if not needle:
+            raise ValueError("Catalogue search query cannot be empty")
+        if (
+            self._refresh_task is None
+            and time.monotonic() - self._loaded_at >= self.TTL_SECONDS
+        ):
             self.start_background_refresh()
-        else:
-            if self._refresh_task is None and (
-                self._status == "seed"
-                or time.monotonic() - self._loaded_at >= self.TTL_SECONDS
-            ):
-                self.start_background_refresh()
-            if self._refresh_task is not None:
-                await self._refresh_task
-            else:
-                await self._load()
-        matches = [
-            row for row in self._records
-            if any(needle in value.casefold() for value in (row[0], row[2], row[3], row[1]))
-            and (
-                target == "ALL"
-                or row[1] == target
-            )
-        ]
-        start = (page - 1) * page_size
-        items = [
-            {
-                "symbol": f"{row[1]}:{row[0]}",
-                "orderKey": row[0],
-                "exchange": row[1],
-                "yahooSymbol": (
-                    _INDEX_YAHOO_SYMBOLS[row[0]] if row[5] == "index" and row[0] in _INDEX_YAHOO_SYMBOLS else
-                    f"{row[0]}.BO" if row[1] in {"BSE", "BFO"} else
-                    f"{row[0]}.NS" if row[1] in {"NSE", "NFO"} else ""
-                ),
-                "name": row[2],
-                "token": row[4],
-                "category": row[5],
-            }
-            for row in matches[start:start + page_size]
-        ]
-        return {
-            "success": True,
-            "items": items,
-            "totalMatches": len(matches),
-            "totalPages": max(1, (len(matches) + page_size - 1) // page_size),
-            "page": page,
-            "pageSize": page_size,
-            "catalogueSize": len(self._records),
-            "catalogueCounts": dict(self._counts),
-            "catalogueStatus": self._status,
-        }
+        return await asyncio.to_thread(
+            self._search_sync,
+            needle,
+            exchange.upper(),
+            page,
+            page_size,
+        )
 
     async def coverage(self) -> dict[str, Any]:
-        await self._load()
+        counts = await asyncio.to_thread(self._read_counts)
         return {
-            "catalogueSize": len(self._records),
-            "catalogueCounts": dict(self._counts),
+            "catalogueSize": sum(counts.values()),
+            "catalogueCounts": counts,
             "catalogueStatus": self._status,
         }
 

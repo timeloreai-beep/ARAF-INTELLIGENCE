@@ -13,8 +13,9 @@ import time
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from enum import Enum
-from typing import Any
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 import pyotp
@@ -398,6 +399,83 @@ class ShoonyaAdapter(BrokerAdapter):
             if cache and exchange in self.OPTION_MASTER_URLS:
                 self._option_master_cache[exchange] = (time.monotonic(), rows)
             return [dict(row) for row in rows]
+
+    async def _scrip_master_payload(self, exchange: str) -> bytes:
+        url = self.SCRIP_MASTER_URLS.get(exchange)
+        if not url:
+            raise ValueError("Shoonya scrip master supports NSE, BSE, NFO, or BFO")
+
+        async with httpx.AsyncClient(timeout=20, transport=self.transport) as client:
+            await self.rate_limit_backoff.wait_before_request()
+            response = await client.get(url)
+        await self.rate_limit_backoff.handle_response(response)
+        payload = response.content
+        if not payload or len(payload) > 25 * 1024 * 1024:
+            raise RuntimeError("Shoonya scrip master has an invalid size")
+        return payload
+
+    @staticmethod
+    def _iter_scrip_master_rows(payload: bytes) -> Iterator[dict[str, Any]]:
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(payload))
+            entries = [
+                info for info in archive.infolist()
+                if info.filename.lower().endswith(".txt")
+            ]
+            if len(entries) != 1 or entries[0].file_size > 100 * 1024 * 1024:
+                archive.close()
+                raise RuntimeError("Shoonya scrip master archive is invalid")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise RuntimeError("Shoonya scrip master could not be decoded") from exc
+
+        with archive:
+            with archive.open(entries[0]) as binary_stream:
+                with io.TextIOWrapper(binary_stream, encoding="utf-8-sig") as text_stream:
+                    reader = csv.DictReader(text_stream)
+                    headers = {str(header).strip().lower() for header in reader.fieldnames or []}
+                    if not {"exchange", "token"} <= headers or not (
+                        {"symbol", "tradingsymbol"} & headers
+                    ):
+                        raise RuntimeError("Shoonya scrip master is missing required columns")
+                    yield from reader
+
+    @staticmethod
+    def _read_scrip_master_batch(
+        rows: Any,
+        batch_size: int,
+    ) -> list[dict[str, Any]]:
+        return list(islice(rows, batch_size))
+
+    async def iter_scrip_master_batches(
+        self,
+        exchange: str,
+        *,
+        batch_size: int = 1000,
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        if batch_size < 1:
+            raise ValueError("Scrip master batch size must be positive")
+        rows = self._iter_scrip_master_rows(await self._scrip_master_payload(exchange))
+        yielded = False
+        while True:
+            batch = await asyncio.to_thread(
+                self._read_scrip_master_batch,
+                rows,
+                batch_size,
+            )
+            if not batch:
+                if not yielded:
+                    raise RuntimeError("Shoonya scrip master is empty")
+                return
+            yielded = True
+            yield batch
+
+    async def iter_scrip_master(
+        self,
+        exchange: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        async for batch in self.iter_scrip_master_batches(exchange):
+            for row in batch:
+                yield row
 
     async def search_instrument(self, symbol: str, exchange: str) -> dict[str, Any]:
         if not self.session_token or self._session_invalidated:

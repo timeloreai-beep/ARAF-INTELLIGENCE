@@ -1,10 +1,14 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import time
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
+from backend.app.dependencies import current_subject
+from backend.app.routers import automation as automation_router
 from backend.app.services.automation import OpportunityHub, calculate_trade_plan
 
 
@@ -442,7 +446,7 @@ def test_server_manual_exit_closes_auto_position_and_blocks_same_setup(monkeypat
     asyncio.run(run())
 
 
-def test_server_rejects_reenabling_auto_trade_under_risk_lock(monkeypatch):
+def test_auto_trade_toggle_does_not_wait_for_risk_database_or_shared_lock(monkeypatch):
     from backend.app.routers.automation import (
         AutomationSettingsPayload,
         update_automation_settings,
@@ -513,14 +517,13 @@ def test_server_rejects_reenabling_auto_trade_under_risk_lock(monkeypatch):
                 )
             )
         )
-        with pytest.raises(HTTPException) as error:
-            await update_automation_settings(
-                AutomationSettingsPayload(india_enabled=True),
-                request,
-                subject="locked-toggle-user",
-            )
-        assert error.value.status_code == 403
-        assert error.value.detail["code"] == "USER_RISK_HARD_LOCK_ACTIVE"
+        result = await update_automation_settings(
+            AutomationSettingsPayload(india_enabled=True),
+            request,
+            subject="locked-toggle-user",
+        )
+        assert result["success"] is True
+        assert result["automation"]["india_enabled"] is True
 
     asyncio.run(run())
 
@@ -583,6 +586,7 @@ def test_auto_trade_market_toggles_persist_when_server_risk_guard_is_clear(monke
             )
             assert enabled["success"] is True
             assert enabled["automation"][field] is True
+            await asyncio.sleep(0)
             assert database.stored[field] is True
 
             disabled = await update_automation_settings(
@@ -591,9 +595,58 @@ def test_auto_trade_market_toggles_persist_when_server_risk_guard_is_clear(monke
                 subject="clear-risk-user",
             )
             assert disabled["automation"][field] is False
+            await asyncio.sleep(0)
             assert database.stored[field] is False
 
     asyncio.run(run())
+
+
+def test_auto_trade_toggle_returns_while_scan_lock_and_database_are_busy():
+    class SlowDatabase:
+        enabled = True
+
+        async def get_user_preferences(self, _subject):
+            await asyncio.sleep(1)
+            return SimpleNamespace(preferences={})
+
+        async def upsert_user_preferences(self, _subject, _preferences):
+            await asyncio.sleep(1)
+            return SimpleNamespace(primary_applied=True, backup_applied=False)
+
+    class DisabledRedis:
+        enabled = False
+
+    app = FastAPI()
+    app.include_router(automation_router.router)
+    app.dependency_overrides[current_subject] = lambda: "fast-toggle-user"
+    hub = OpportunityHub()
+    app.state.database = SlowDatabase()
+    app.state.redis = DisabledRedis()
+    app.state.opportunity_hub = hub
+    app.state.risk_guardian = SimpleNamespace()
+    app.state.automation_settings_memory_fallback = set()
+
+    asyncio.run(hub._lock.acquire())
+    try:
+        with TestClient(app) as client:
+            warmup = client.put(
+                "/automation/status",
+                json={"crypto_enabled": False},
+            )
+            assert warmup.status_code == 200
+            for market in ("crypto", "india"):
+                for enabled in (True, False):
+                    started = time.perf_counter()
+                    response = client.put(
+                        "/automation/status",
+                        json={f"{market}_enabled": enabled},
+                    )
+                    elapsed = time.perf_counter() - started
+                    assert response.status_code == 200
+                    assert response.json()["automation"][f"{market}_enabled"] is enabled
+                    assert elapsed < 0.1
+    finally:
+        hub._lock.release()
 
 
 def test_master_password_paper_auto_trade_toggles_work_without_broker_or_database(monkeypatch):

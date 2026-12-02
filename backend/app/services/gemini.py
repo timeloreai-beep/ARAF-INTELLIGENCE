@@ -13,8 +13,6 @@ GEMINI_MODEL_PRIORITY = (
     "gemini-3-flash-preview",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
 )
 GEMINI_REQUEST_TIMEOUT_SECONDS = 15.0
 _GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -80,9 +78,16 @@ def _raise_failure(
     ]
     if safe_attempts:
         last = safe_attempts[-1]
+        status_summary = ", ".join(
+            f"{attempt['model']}: {attempt['status_code']}"
+            for attempt in safe_attempts
+        )
         raise GeminiAPIError(
             status_code=int(last["status_code"]),
-            message=str(last["message"]),
+            message=(
+                f"All Gemini models failed ({status_summary}). "
+                f"Last error: {last['message']}"
+            ),
             model=str(last["model"]),
             attempts=safe_attempts,
         )

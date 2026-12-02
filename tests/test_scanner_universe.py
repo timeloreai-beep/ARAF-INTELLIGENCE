@@ -142,6 +142,40 @@ def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch)
     assert calls == [[0, 499], [500, 999]]
 
 
+def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty(monkeypatch):
+    class UnavailableSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, *_args, **_kwargs):
+            raise scanner_module.aiohttp.ClientError("TradingView unavailable")
+
+    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", UnavailableSession)
+    india = asyncio.run(UniverseScanner().scan_india_tradingview())
+
+    async def empty_provider(_limit):
+        return []
+
+    scanner = UniverseScanner()
+    monkeypatch.setattr(scanner, "_scan_crypto_binance", empty_provider)
+    monkeypatch.setattr(scanner, "_scan_crypto_coingecko", empty_provider)
+    monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", empty_provider)
+    crypto = asyncio.run(scanner.scan_crypto())
+
+    assert len(india) > 100
+    assert sum(item["exchange"] == "NSE" for item in india) >= 100
+    assert any(item["symbol"] == "MRF" for item in india)
+    assert len({(item["exchange"], item["symbol"]) for item in india}) == len(india)
+    assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in india)
+    assert len(crypto) >= 50
+    assert any(item["symbol"] == "SOLUSDT" for item in crypto)
+    assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in crypto)
+    assert all(item["price"] == 0 for item in crypto)
+
+
 def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monkeypatch):
     calls = []
 

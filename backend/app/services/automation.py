@@ -93,19 +93,22 @@ class OpportunityHub:
         self._lock = asyncio.Lock()
 
     async def get_settings(self, subject: str) -> dict[str, Any]:
-        async with self._lock:
-            return dict(self._settings.get(subject, {
-                "crypto_enabled": False,
-                "india_enabled": False,
-                "dailyBudgetInr": 10000,
-                "allowedMarkets": "ALL",
-            }))
+        return dict(self._settings.get(subject, {
+            "crypto_enabled": False,
+            "india_enabled": False,
+            "dailyBudgetInr": 10000,
+            "allowedMarkets": "ALL",
+        }))
 
     async def set_settings(self, subject: str, values: dict[str, Any]) -> dict[str, Any]:
-        current = await self.get_settings(subject)
+        current = self._settings.get(subject, {
+            "crypto_enabled": False,
+            "india_enabled": False,
+            "dailyBudgetInr": 10000,
+            "allowedMarkets": "ALL",
+        }).copy()
         current.update(values)
-        async with self._lock:
-            self._settings[subject] = current
+        self._settings[subject] = current
         return dict(current)
 
     async def publish(

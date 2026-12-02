@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 import re
@@ -471,6 +472,7 @@ async def terminal_deep_scan(
     ) as exc:
         raise HTTPException(status_code=502, detail="Market scan is unavailable") from exc
     scanned_count = len(items)
+    gc.collect()
     eligible_count = sum(1 for item in items if item.get("eligible") is True)
     nse_scanned = sum(1 for item in items if item.get("exchange") == "NSE")
     bse_scanned = sum(1 for item in items if item.get("exchange") == "BSE")
@@ -478,18 +480,46 @@ async def terminal_deep_scan(
         items = [item for item in items if item.get("eligible") is True]
     start = (page - 1) * pageSize
     selected = items[start:start + pageSize]
+    normalized_items = []
+    for item in selected:
+        order_key = str(item.get("symbol") or "").upper()
+        item_exchange = str(item.get("exchange") or ("COINDCX" if market == "CRYPTO" else "NSE")).upper()
+        is_crypto = market == "CRYPTO"
+        yahoo_symbol = item.get("yahoo_symbol") or (
+            f"{order_key[:-4]}-USD" if is_crypto
+            else "^NSEI" if order_key == "NIFTY"
+            else "^NSEBANK" if order_key == "BANKNIFTY"
+            else "^BSESN" if order_key == "SENSEX"
+            else "^BSEBANK" if order_key == "BANKEX"
+            else f"{order_key}.BO" if item_exchange == "BSE"
+            else f"{order_key}.NS"
+        )
+        normalized_items.append({
+            **item,
+            "id": item.get("id") or f"scan_{item_exchange.lower()}_{order_key.lower()}",
+            "orderKey": item.get("orderKey") or order_key,
+            "symbol": f"{item_exchange}:{order_key}",
+            "exchange": item_exchange,
+            "yahooSymbol": yahoo_symbol,
+            "category": "crypto" if is_crypto else "indian",
+        })
     coverage = await instrument_catalogue.coverage()
     counts = coverage["catalogueCounts"]
     indian_catalogue_count = counts.get("NSE", 0) + counts.get("BSE", 0)
+    fallback_candidates = any(
+        item.get("data_source") == "STATIC_CANDIDATE_QUEUE"
+        for item in selected
+    )
     return {
         "success": True,
-        "items": selected,
+        "items": normalized_items,
         "page": page,
         "pageSize": pageSize,
         "total": len(items),
         "totalPages": max(1, math.ceil(len(items) / pageSize)),
         "universeCount": scanned_count,
-        "expectedUniverse": scanned_count if market == "CRYPTO" else indian_catalogue_count,
+        "scanned_count": scanned_count,
+        "expectedUniverse": scanned_count if market == "CRYPTO" else max(scanned_count, indian_catalogue_count),
         "discovered": scanned_count,
         "baselineScanned": scanned_count,
         "eligibleCount": eligible_count,
@@ -502,5 +532,11 @@ async def terminal_deep_scan(
         "catalogueSize": coverage["catalogueSize"],
         "catalogueCounts": counts,
         "catalogueStatus": coverage["catalogueStatus"],
-        "source": "TRADINGVIEW_INDIA_FULL" if market == "INDIA" else "BINANCE_24HR_FULL",
+        "source": (
+            "STATIC_SEED_CANDIDATES"
+            if fallback_candidates
+            else "TRADINGVIEW_INDIA_FULL"
+            if market == "INDIA"
+            else "BINANCE_24HR_FULL"
+        ),
     }

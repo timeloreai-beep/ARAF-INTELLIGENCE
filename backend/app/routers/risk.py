@@ -35,6 +35,23 @@ def _risk_write_succeeded(report: dict) -> bool:
     )
 
 
+def _is_master_terminal_session(request: Request, subject: str) -> bool:
+    claims = getattr(request.state, "auth_claims", {})
+    return subject == "master-terminal" and claims.get("role") == "master"
+
+
+def _risk_state_response(state, *, persistence: str = "database") -> dict:
+    risk = RiskGuardian.to_record(state)
+    risk["hard_locked"] = state.is_hard_locked
+    return {
+        "success": True,
+        "status": "locked" if state.is_hard_locked else "ok",
+        "hard_locked": state.is_hard_locked,
+        "risk": risk,
+        "persistence": persistence,
+    }
+
+
 @router.post("/configure")
 async def configure_risk(
     payload: RiskConfig,
@@ -81,12 +98,17 @@ async def risk_state(
     guardian: RiskGuardian = Depends(get_risk_guardian),
 ) -> dict:
     if not _has_durable_risk_store(request):
-        raise HTTPException(status_code=503, detail="A persistent risk store is required")
+        if not _is_master_terminal_session(request, subject):
+            raise HTTPException(status_code=503, detail="A persistent risk store is required")
+        return _risk_state_response(
+            guardian.get_state(subject),
+            persistence="memory",
+        )
     try:
         state = await load_risk_state(request, subject, guardian)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Risk state persistence is unavailable") from exc
-    return {"success": True, "risk": state.__dict__}
+    return _risk_state_response(state)
 
 
 @router.post("/pnl")
@@ -98,6 +120,18 @@ async def sync_daily_pnl(
 ) -> dict:
     database = request.app.state.database
     if not getattr(database, "enabled", False):
+        if _is_master_terminal_session(request, subject):
+            try:
+                state = await load_risk_state(request, subject, guardian)
+            except RuntimeError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Risk state persistence is unavailable",
+                ) from exc
+            return _risk_state_response(
+                state,
+                persistence="redis" if request.app.state.redis.enabled else "memory",
+            )
         raise HTTPException(
             status_code=503,
             detail="Server-side paper P&L source is unavailable",
@@ -133,12 +167,10 @@ async def sync_daily_pnl(
         raise HTTPException(status_code=503, detail="Daily P&L persistence failed") from exc
     if not _risk_write_succeeded(persistence):
         raise HTTPException(status_code=503, detail="Daily P&L could not be stored")
-    return {
-        "success": True,
-        "risk": state.__dict__,
-        "persistence": persistence,
-        "persistence_degraded": is_persistence_degraded(persistence),
-    }
+    response = _risk_state_response(state)
+    response["persistence"] = persistence
+    response["persistence_degraded"] = is_persistence_degraded(persistence)
+    return response
 
 
 @router.post("/admin/reset")

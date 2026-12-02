@@ -34,8 +34,8 @@ def test_market_news_translation_failure_preserves_items_and_google_error():
             raise GeminiAPIError(
                 429,
                 "Quota exceeded",
-                "gemini-2.5-flash",
-                [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+                "gemini-flash-lite-latest",
+                [{"model": "gemini-flash-lite-latest", "status_code": 429, "message": "Quota exceeded"}],
             )
 
     request = SimpleNamespace(

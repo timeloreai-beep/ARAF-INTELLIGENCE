@@ -130,7 +130,7 @@ def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypat
         async def post(self, url, **kwargs):
             self.calls.append((url, kwargs))
             assert kwargs["timeout"] == 15
-            status_codes = [404, 429, 500, 503, 404, 200]
+            status_codes = [404, 429, 503, 200]
             return StatusResponse(status_codes[len(self.calls) - 1])
 
     FallbackClient.calls = []
@@ -292,7 +292,11 @@ def test_gemini_reports_google_status_and_message_without_api_key(monkeypatch):
         asyncio.run(gemini.generate_content_async("AQ.test-key", "prompt"))
     except GeminiAPIError as exc:
         assert exc.status_code == 429
-        assert exc.message == "Quota exceeded: [REDACTED]"
+        assert "gemini-flash-lite-latest: 429" in exc.message
+        assert "gemini-3-flash-preview: 429" in exc.message
+        assert "gemini-3.5-flash: 429" in exc.message
+        assert "gemini-3.8-flash: 429" in exc.message
+        assert "Last error: Quota exceeded: [REDACTED]" in exc.message
         assert exc.attempts[-1]["status_code"] == 429
     else:
         raise AssertionError("Gemini API failure was not surfaced")
@@ -308,8 +312,8 @@ def test_ai_guardian_returns_exact_gemini_http_failure(monkeypatch):
         raise GeminiAPIError(
             429,
             "Quota exceeded",
-            "gemini-2.5-flash",
-            [{"model": "gemini-2.5-flash", "status_code": 429, "message": "Quota exceeded"}],
+            "gemini-flash-lite-latest",
+            [{"model": "gemini-flash-lite-latest", "status_code": 429, "message": "Quota exceeded"}],
         )
 
     monkeypatch.setattr(ai_guardian, "get_settings", lambda: SimpleNamespace(gemini_api_key="test-key"))

@@ -4,4 +4,5 @@ firebase-key.json
 __pycache__/
 *.py[cod]
 .pytest_cache/
+data/catalogue.sqlite*
 LEGACY_JS_BACKUP/

@@ -4028,7 +4028,18 @@ async function runFullMarketDiamondScan(isManual = false) {
                 method: "GET",
                 query: "eligibleOnly=1&page=1&pageSize=500"
             }).then(r => r.ok ? r.data : null).catch(() => null),
-            secureApiCall("crypto_tickers").then(r => r.ok && Array.isArray(r.data?.items) ? r.data.items : null).catch(() => null)
+            secureApiCall("crypto_tickers").then(async r => {
+                if (r.ok && Array.isArray(r.data?.items) && r.data.items.length) {
+                    return { items: r.data.items, source: r.data.source || "BINANCE_SPOT_PUBLIC" };
+                }
+                const fallback = await secureApiCall("deep_scanner", {
+                    method: "GET",
+                    query: "market=CRYPTO&eligibleOnly=1&page=1&pageSize=500"
+                });
+                return fallback.ok && Array.isArray(fallback.data?.items)
+                    ? { items: fallback.data.items, source: fallback.data.source, universeCount: fallback.data.universeCount }
+                    : null;
+            }).catch(() => null)
         ]);
 
         const universeItems = [];
@@ -4146,38 +4157,44 @@ async function runFullMarketDiamondScan(isManual = false) {
             });
         } else {
             const binData = binRes.status === "fulfilled" ? binRes.value : null;
-            if (Array.isArray(binData)) {
-                cryptoScannedCount = binData.filter(t =>
-                    t.symbol && Number(t.lastPrice || 0) > 0
-                ).length;
-                const usdtPairs = binData.filter(t =>
-                    t.symbol && t.symbol.endsWith("USDT") &&
-                    !/UPUSDT$|DOWNUSDT$|BEARUSDT$|BULLUSDT$|USDCUSDT$|FDUSDUSDT$|TUSDUSDT$/.test(t.symbol) &&
-                    Number(t.quoteVolume || 0) >= 5000000 && Number(t.lastPrice || 0) > 0
-                );
+            const cryptoRows = Array.isArray(binData?.items) ? binData.items : [];
+            if (cryptoRows.length) {
+                const isSeedQueue = binData.source === "STATIC_SEED_CANDIDATES";
+                cryptoScannedCount = Number(binData.universeCount)
+                    || cryptoRows.filter(t => t.symbol && (isSeedQueue || Number(t.lastPrice || 0) > 0)).length;
+                const usdtPairs = cryptoRows.filter(t => {
+                    const orderKey = String(t.orderKey || t.symbol || "").split(":").pop().toUpperCase();
+                    const quoteVolume = Number(t.quoteVolume ?? t.turnover ?? 0);
+                    const price = Number(t.lastPrice ?? t.price ?? 0);
+                    const isSeed = t.data_source === "STATIC_CANDIDATE_QUEUE" || isSeedQueue;
+                    return orderKey.endsWith("USDT")
+                        && !/UPUSDT$|DOWNUSDT$|BEARUSDT$|BULLUSDT$|USDCUSDT$|FDUSDUSDT$|TUSDUSDT$/.test(orderKey)
+                        && (isSeed ? t.eligible !== false : quoteVolume >= 5000000 && price > 0);
+                });
                 cryptoEligibleCount = usdtPairs.length;
-                usdtPairs.sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume)).forEach(t => {
-                    const sym = t.symbol.toUpperCase();
-                    const fullSym = `BINANCE:${sym}`;
-                    const lp = Number(t.lastPrice);
-                    const chg = Number(t.priceChangePercent || 0);
+                usdtPairs.sort((a, b) => Number(b.quoteVolume ?? b.turnover ?? 0) - Number(a.quoteVolume ?? a.turnover ?? 0)).forEach(t => {
+                    const sym = String(t.orderKey || t.symbol || "").split(":").pop().toUpperCase();
+                    const exchange = String(t.exchange || "BINANCE").toUpperCase();
+                    const fullSym = `${exchange}:${sym}`;
+                    const lp = Number(t.lastPrice ?? t.price ?? 0);
+                    const chg = Number(t.priceChangePercent ?? t.change_pct ?? 0);
                     if (seenSymbols.has(fullSym)) {
                         const ex = universeItems.find(x => x.symbol === fullSym);
-                        if (ex) { ex.turnover = Number(t.quoteVolume); ex.volume = Number(t.volume || 0); }
+                        if (ex) { ex.turnover = Number(t.quoteVolume ?? t.turnover ?? 0); ex.volume = Number(t.volume || 0); }
                         return;
                     }
                     seenSymbols.add(fullSym);
                     universeItems.push({
                         id: `cry_${sym.toLowerCase()}`, orderKey: sym, symbol: fullSym, yahooSymbol: `${sym.replace(/USDT$/, "")}-USD`,
-                        name: `${sym.replace(/USDT$/, "")} / USDT`, exchange: "BINANCE", category: "crypto",
+                        name: t.name || `${sym.replace(/USDT$/, "")} / USDT`, exchange, category: "crypto",
                         price: lp, priceFormatted: lp < 1 ? `$${lp.toFixed(4)}` : `$${lp.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-                        high: Number(t.highPrice || lp), low: Number(t.lowPrice || lp),
+                        high: Number(t.highPrice ?? t.high ?? lp), low: Number(t.lowPrice ?? t.low ?? lp),
                         changePct: Number(chg.toFixed(2)), change: `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`,
-                        volume: Number(t.volume || 0), turnover: Number(t.quoteVolume || 0),
+                        volume: Number(t.volume || 0), turnover: Number(t.quoteVolume ?? t.turnover ?? 0),
                         rvol: null, atr: null,
-                        sector: "Crypto Spot/Perp",
+                        sector: isSeedQueue ? "Crypto Candidate Queue" : "Crypto Spot/Perp",
                         eligible: true,
-                        dataQuality: "LIVE",
+                        dataQuality: lp > 0 ? "LIVE" : "CANDIDATE_ONLY",
                         opp: prevOppMap.get(fullSym) || null
                     });
                 });
@@ -4215,6 +4232,14 @@ async function runFullMarketDiamondScan(isManual = false) {
                 if (!bars || bars.length < 40) {
                     bars = await fetchQuickCandlesForScanner(item);
                     if (bars.length > 0) {
+                        const lastClosed = bars[bars.length - 1];
+                        item.price = Number(lastClosed.close);
+                        item.high = Number(lastClosed.high || lastClosed.close);
+                        item.low = Number(lastClosed.low || lastClosed.close);
+                        item.priceFormatted = item.category === "crypto"
+                            ? `$${item.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}`
+                            : `₹${item.price.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+                        if (item.dataQuality === "CANDIDATE_ONLY") item.dataQuality = "DELAYED_CLOSED_CANDLES";
                         if (!QUANT_FEATURE_STORE.candlesByTf[item.id]) {
                             QUANT_FEATURE_STORE.candlesByTf[item.id] = { "1m": [], "3m": [], "5m": [], "15m": [], "30m": [], "1h": [], "4h": [], "1d": [] };
                         }
@@ -6211,9 +6236,25 @@ function exportGovernanceAuditTrail() {
     URL.revokeObjectURL(url);
 }
 
-function switchTab(name) {
-    // Update browser history for SPA navigation
-    window.history.pushState({ tab: name }, `ARAF - ${name}`, `?tab=${name}`);
+let activeTabName = "Home";
+
+function closeVisibleModalForBack() {
+    const closableModals = [
+        ["opportunityPopupModal", dismissOpportunityPopup],
+        ["assetDetailModal", closeAssetDetailModal],
+        ["analysisModal", closeAnalysisModal],
+        ["newsReaderModal", closeNewsReaderModal]
+    ];
+    const visibleModal = closableModals.find(([id]) => {
+        const modal = document.getElementById(id);
+        return modal && !modal.classList.contains("hidden");
+    });
+    if (!visibleModal) return false;
+    visibleModal[1]();
+    return true;
+}
+
+function switchTab(name, pushState = true) {
     if (
         SESSION_VAULT.activeUser
         && SESSION_VAULT.activeUser.isActive !== false
@@ -6234,6 +6275,13 @@ function switchTab(name) {
         Ipo: "tabContentIpo",
         Settings: "tabContentSettings"
     };
+    const tabName = Object.keys(tabMap).find(
+        tab => tab.toLowerCase() === String(name).toLowerCase()
+    ) || "Home";
+    if (pushState) {
+        window.history.pushState({ tab: tabName }, `ARAF - ${tabName}`, `#${tabName}`);
+    }
+    activeTabName = tabName;
 
     Object.entries(tabMap).forEach(([key, contentId]) => {
         const tabEl = document.getElementById(contentId);
@@ -6242,13 +6290,13 @@ function switchTab(name) {
         if (navEl) navEl.className = "flex flex-col items-center justify-center text-slate-400 hover:text-slate-900";
     });
 
-    const targetContent = document.getElementById(tabMap[name] || `tabContent${name}`);
+    const targetContent = document.getElementById(tabMap[tabName]);
     if (targetContent) targetContent.classList.remove("hidden");
 
-    const activeNav = document.getElementById(`navBtn${name}`);
+    const activeNav = document.getElementById(`navBtn${tabName}`);
     if (activeNav) activeNav.className = "flex flex-col items-center justify-center text-[#00d09c] font-bold";
 
-    if (name === "ShoonyaPos") {
+    if (tabName === "ShoonyaPos") {
         syncRealBrokerBalances();
         renderTradeHistory();
         initSyncPositionsToMemory();
@@ -6256,18 +6304,18 @@ function switchTab(name) {
         syncServerRiskState();
         handleOrderSymbolChange();
     }
-    if (name === "Holdings") {
+    if (tabName === "Holdings") {
         renderHoldingsItems();
         syncBrokerHoldingsAndOrders();
     }
-    if (name === "NewsAi" && allFetchedNewsItems.length === 0) fetchRealFinancialNews();
-    if (name === "Ipo") {
+    if (tabName === "NewsAi" && allFetchedNewsItems.length === 0) fetchRealFinancialNews();
+    if (tabName === "Ipo") {
         fetchRealIpoData();
         fetchRealIpoNews();
         syncAutoTradeState();
     }
-    if (name === "Chart") initTradingViewChart(currentSelectedAsset?.symbol || "NSE:NIFTY", currentSelectedAsset?.yahooSymbol || "");
-    if (name === "Settings") {
+    if (tabName === "Chart") initTradingViewChart(currentSelectedAsset?.symbol || "NSE:NIFTY", currentSelectedAsset?.yahooSymbol || "");
+    if (tabName === "Settings") {
         updateVaultStatusBadges();
         syncRealBrokerBalances();
         syncServerRiskState();
@@ -6276,6 +6324,21 @@ function switchTab(name) {
 
     window.scrollTo({ top: 0, behavior: "smooth" });
 }
+
+window.addEventListener("popstate", event => {
+    if (closeVisibleModalForBack()) {
+        window.history.pushState(
+            { tab: activeTabName },
+            `ARAF - ${activeTabName}`,
+            `#${activeTabName}`
+        );
+        return;
+    }
+    const targetTab = (event.state && event.state.tab)
+        || window.location.hash.replace("#", "")
+        || "home";
+    switchTab(targetTab, false);
+});
 
 function isNseHoliday(date = new Date()) {
     const istDay = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", weekday: "short" }).format(date);
@@ -6718,6 +6781,7 @@ window.AUTO_TRADE_STATE = {
 let activeIpoNewsLang = "bn";
 let ipoNewsRequestSequence = 0;
 let autoTradeExecutionLog = [];
+const autoTradeToggleBusy = new Set();
 
 function switchIpoAutoSubTab(sub) {
     const isIpo = sub === "ipo";
@@ -6769,6 +6833,7 @@ function renderAutoTradeUi() {
         const status = document.getElementById(`${market}AutoTradeStatusBadge`);
         const onButton = document.getElementById(`btn${market[0].toUpperCase()}${market.slice(1)}AutoTradeOn`);
         const offButton = document.getElementById(`btn${market[0].toUpperCase()}${market.slice(1)}AutoTradeOff`);
+        const toggleBusy = autoTradeToggleBusy.has(market.toUpperCase());
         if (status) {
             status.textContent = enabled ? "ON" : "OFF";
             status.className = enabled
@@ -6776,7 +6841,8 @@ function renderAutoTradeUi() {
                 : "px-2.5 py-1 rounded-lg bg-[#eb5b3c]/15 text-[#eb5b3c] font-mono font-black text-[10px]";
         }
         if (onButton) {
-            onButton.disabled = !serverAutoTradeStateLoaded
+            onButton.disabled = toggleBusy
+                || !serverAutoTradeStateLoaded
                 || SESSION_VAULT.serverRiskState?.isHardLocked === true
                 || st.globalKillSwitch === true;
             onButton.className = enabled
@@ -6784,6 +6850,7 @@ function renderAutoTradeUi() {
                 : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
         }
         if (offButton) {
+            offButton.disabled = toggleBusy;
             offButton.className = !enabled
                 ? "py-2.5 rounded-xl bg-[#eb5b3c] text-white shadow-md transition active:scale-95"
                 : "py-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 transition active:scale-95";
@@ -6894,7 +6961,7 @@ async function runBackendAutomationScan() {
 async function toggleMarketAutoTrade(market, enableBool) {
     const masterSession = Boolean(sessionStorage.getItem(MASTER_SESSION_KEY));
     if (enableBool && !masterSession && !checkProAccess()) return;
-    if (!["CRYPTO", "INDIA"].includes(market)) return;
+    if (!["CRYPTO", "INDIA"].includes(market) || autoTradeToggleBusy.has(market)) return;
     if (enableBool && (
         !serverAutoTradeStateLoaded
         || SESSION_VAULT.serverRiskState?.isHardLocked === true
@@ -6915,12 +6982,15 @@ async function toggleMarketAutoTrade(market, enableBool) {
         [key]: enableBool,
         [camelKey]: enableBool
     };
+    autoTradeToggleBusy.add(market);
     renderAutoTradeUi();
 
+    let refreshAfterFailure = false;
     try {
         const res = await fastApiRequest("/automation/status", {
             method: "PUT",
-            body: { [`${market.toLowerCase()}_enabled`]: enableBool }
+            body: { [`${market.toLowerCase()}_enabled`]: enableBool },
+            timeoutMs: 20000
         });
         const automation = res.data?.automation || res.data?.status;
         if (!res.ok || !automation || (automation[key] ?? automation[camelKey]) !== enableBool) {
@@ -6944,8 +7014,12 @@ async function toggleMarketAutoTrade(market, enableBool) {
         };
         renderAutoTradeUi();
         alert(`Auto-trade ${enableBool ? "enable" : "disable"} failed: ${error.message || error}`);
-        await syncAutoTradeState();
+        refreshAfterFailure = true;
+    } finally {
+        autoTradeToggleBusy.delete(market);
+        renderAutoTradeUi();
     }
+    if (refreshAfterFailure) await syncAutoTradeState();
 }
 
 async function saveAutoTradeBudgetConfig() {

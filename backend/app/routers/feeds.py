@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+import sqlite3
 from datetime import datetime, timezone
 from typing import Set
 from urllib.parse import quote
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSo
 from fastapi.responses import JSONResponse
 
 from ..dependencies import current_subject
+from ..services.catalogue import instrument_catalogue
 from ..services.price_feeds import get_price_feed_manager, PriceTick
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,31 @@ _YAHOO_INTERVAL_MS = {
 }
 _BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 _COINDCX_CANDLES_URL = "https://public.coindcx.com/market_data/candles"
+
+
+@router.get("/search")
+async def search_instruments(
+    q: str = Query(min_length=1, max_length=80),
+    exchange: str = Query(
+        default="ALL",
+        pattern="^(ALL|NSE|BSE|BINANCE|COINDCX|NFO|BFO)$",
+    ),
+    page: int = Query(default=1, ge=1, le=500),
+    pageSize: int = Query(default=50, ge=1, le=100),
+    _subject: str = Depends(current_subject),
+) -> dict:
+    try:
+        return await instrument_catalogue.search(
+            q,
+            exchange=exchange,
+            page=page,
+            page_size=pageSize,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        logger.exception("SQLite instrument catalogue search failed")
+        raise HTTPException(status_code=503, detail="Instrument search is unavailable") from exc
 
 
 def _closed_binance_candles(rows: object, now_ms: int) -> list[dict]:

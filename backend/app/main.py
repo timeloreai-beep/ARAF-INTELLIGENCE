@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import asyncio
+import gc
 import logging
 import time
 from datetime import datetime, timezone
@@ -114,7 +115,11 @@ async def _load_master_auditor_evaluation(app: FastAPI, position, shoonya: Shoon
     if len(candles) < 30:
         raise RuntimeError("Insufficient closed candles for master audit")
 
-    evaluation = evaluate_market_masters(market, candles)
+    evaluation = await asyncio.to_thread(
+        evaluate_market_masters,
+        market,
+        candles,
+    )
     cache[cache_key] = {
         "cached_at": time.monotonic(),
         "evaluation": evaluation,
@@ -470,7 +475,11 @@ async def _scan_master_market(app: FastAPI, market: str) -> None:
                 timeout=20,
             )
 
-        evaluation = evaluate_market_masters(market, candles)
+        evaluation = await asyncio.to_thread(
+            evaluate_market_masters,
+            market,
+            candles,
+        )
         _update_master_market_statuses(
             app,
             market,
@@ -510,10 +519,13 @@ async def _universe_master_scan_worker(app: FastAPI) -> None:
 
 
 async def _run_master_scan_cycle(app: FastAPI) -> None:
-    await asyncio.gather(
-        _scan_master_market(app, "CRYPTO"),
-        _scan_master_market(app, "INDIA"),
-    )
+    try:
+        await asyncio.gather(
+            _scan_master_market(app, "CRYPTO"),
+            _scan_master_market(app, "INDIA"),
+        )
+    finally:
+        gc.collect()
 
 
 @asynccontextmanager
