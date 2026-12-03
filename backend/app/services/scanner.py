@@ -380,10 +380,21 @@ class UniverseScanner:
         for name, fetch in providers:
             try:
                 universe = await fetch(limit)
-            except (httpx.HTTPError, asyncio.TimeoutError, TypeError, ValueError) as exc:
+            except (
+                httpx.HTTPError,
+                asyncio.TimeoutError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+            ) as exc:
                 last_error = exc
                 logger.warning("Crypto scanner provider %s failed: %s", name, exc)
                 continue
+            if not isinstance(universe, list):
+                last_error = TypeError("Crypto scanner provider returned a non-list result")
+                logger.warning("Crypto scanner provider %s returned an invalid result", name)
+                continue
+            universe = [dict(item) for item in universe if isinstance(item, dict)]
             if not universe:
                 logger.warning("Crypto scanner provider %s returned no usable markets", name)
                 continue

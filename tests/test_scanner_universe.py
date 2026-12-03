@@ -358,6 +358,30 @@ def test_crypto_scanner_handles_provider_type_errors_without_crashing(monkeypatc
     assert result[0]["data_source"] == "STATIC_CANDIDATE_QUEUE"
 
 
+def test_crypto_scanner_skips_malformed_provider_results(monkeypatch):
+    scanner = UniverseScanner()
+    calls = []
+
+    async def malformed(_limit):
+        return [None]
+
+    async def valid(_limit):
+        calls.append("coindcx")
+        return [{"symbol": "BTCUSDT", "data_source": "coindcx"}]
+
+    async def unused(_limit):
+        raise AssertionError("later providers should not be called")
+
+    monkeypatch.setattr(scanner, "_scan_crypto_binance", malformed)
+    monkeypatch.setattr(scanner, "_scan_crypto_coindcx", valid)
+    monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", unused)
+
+    result = asyncio.run(scanner.scan_crypto(limit=1))
+
+    assert calls == ["coindcx"]
+    assert result == [{"symbol": "BTCUSDT", "data_source": "coindcx"}]
+
+
 def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypatch):
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     calls = []

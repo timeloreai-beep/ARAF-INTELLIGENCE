@@ -14,7 +14,13 @@ def test_crypto_candles_fall_back_to_coindcx_after_binance_block():
     async def handler(request):
         requested_urls.append(str(request.url))
         if "data-api.binance.vision" in request.url.host:
-            return httpx.Response(451, request=request)
+            assert request.headers["user-agent"].startswith(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+            )
+            return httpx.Response(418, request=request)
+        assert request.headers["user-agent"].startswith(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        )
         return httpx.Response(
             200,
             json=[{
