@@ -6,7 +6,7 @@ from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 from ..dependencies import current_subject
-from ..services.gemini import GeminiAPIError
+from ..services.gemini import GeminiAPIError, configured_gemini_api_keys
 
 router = APIRouter(prefix="/news", tags=["news"])
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ async def translate_news(
 ) -> TranslateResponse:
     """Translate news items to target languages using Gemini Flash."""
     engine = request.app.state.news_engine
-    if not str(engine.settings.gemini_api_key or "").strip():
+    if not configured_gemini_api_keys(engine.settings):
         return TranslateResponse(
             success=False,
             items=payload.items,

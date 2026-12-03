@@ -6,7 +6,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
-from ..services.gemini import GeminiAPIError, generate_content_async
+from ..services.gemini import (
+    GeminiAPIError,
+    configured_gemini_api_keys,
+    generate_content_async,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai_guardian", tags=["ai_guardian"])
@@ -76,7 +80,15 @@ CRITICAL RULES:
     return context_block
 
 
-async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str) -> str:
+async def _call_gemini_with_bengali(
+    settings,
+    prompt: str,
+    lang_name: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    semaphore: Any = None,
+    user_api_keys: str | None = None,
+) -> str:
     """Call Gemini using the configured model fallback order."""
     validate = None
     if lang_name and "bn" in str(lang_name).lower():
@@ -84,10 +96,14 @@ async def _call_gemini_with_bengali(settings, prompt: str, lang_name: str) -> st
             sum(1 for char in reply if "\u0980" <= char <= "\u09FF")
             / max(len(reply), 1)
         ) >= 0.5
+    api_keys = configured_gemini_api_keys(settings, user_api_keys)
     return await generate_content_async(
-        settings.gemini_api_key,
+        api_keys[0] if api_keys else "",
         prompt,
+        api_keys=api_keys,
         validate=validate,
+        client=client,
+        semaphore=semaphore,
     )
 
 
@@ -105,7 +121,8 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
     if not query:
         return JSONResponse(status_code=400, content={"success": False, "reply": "No query provided"})
 
-    if not str(settings.gemini_api_key or "").strip():
+    user_api_keys = request.headers.get("x-gemini-api-key")
+    if not configured_gemini_api_keys(settings, user_api_keys):
         return JSONResponse(
             status_code=503,
             content={"success": False, "reply": "Gemini API key not configured"},
@@ -115,7 +132,14 @@ async def ai_guardian_endpoint(request: Request) -> JSONResponse:
     prompt = _build_guardian_prompt(query, context, history)
 
     try:
-        reply = await _call_gemini_with_bengali(settings, prompt, lang_name)
+        reply = await _call_gemini_with_bengali(
+            settings,
+            prompt,
+            lang_name,
+            client=getattr(request.app.state, "http_client", None),
+            semaphore=getattr(request.app.state, "external_request_semaphore", None),
+            user_api_keys=user_api_keys,
+        )
 
         return JSONResponse(content={"success": True, "reply": reply})
 

@@ -40,23 +40,6 @@ class _AsyncClient:
         return _Response()
 
 
-class _SyncClient:
-    calls = []
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return None
-
-    def post(self, url, **kwargs):
-        self.calls.append((url, kwargs))
-        return _Response()
-
-
 def _assert_key_is_header_not_query(call):
     url, options = call
     assert "key=" not in url
@@ -90,15 +73,15 @@ def test_news_translation_sends_gemini_key_in_header(monkeypatch):
 
 
 def test_news_impact_generation_sends_gemini_key_in_header(monkeypatch):
-    _SyncClient.calls = []
-    monkeypatch.setattr(gemini.httpx, "Client", _SyncClient)
+    _AsyncClient.calls = []
+    monkeypatch.setattr(gemini.httpx, "AsyncClient", _AsyncClient)
     engine = news.NewsEngine.__new__(news.NewsEngine)
     engine.settings = SimpleNamespace(gemini_api_key="AQ.test-key")
 
-    result = engine._llm_generate_impact("Title", "Description", "IPO", [])
+    result = asyncio.run(engine._llm_generate_impact("Title", "Description", "IPO", []))
 
     assert result == "News. Impact: NEUTRAL. Reason: Stable."
-    _assert_key_is_header_not_query(_SyncClient.calls[0])
+    _assert_key_is_header_not_query(_AsyncClient.calls[0])
 
 
 def test_ai_guardian_falls_through_gemini_model_priority_on_api_errors(monkeypatch):
@@ -305,6 +288,132 @@ def test_gemini_reports_google_status_and_message_without_api_key(monkeypatch):
     for _, options in ErrorClient.calls:
         assert options["headers"]["x-goog-api-key"] == "AQ.test-key"
         assert set(options["json"]) == {"contents"}
+
+
+def test_gemini_rotates_multiple_keys_before_fallback_models(monkeypatch, caplog):
+    class StatusResponse:
+        def __init__(self, status_code, message=""):
+            self.status_code = status_code
+            self.message = message
+
+        def json(self):
+            if self.status_code != 200:
+                return {"error": {"message": self.message}}
+            return {"candidates": [{"content": {"parts": [{"text": "Answer"}]}}]}
+
+    class MultiKeyClient:
+        calls = []
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if len(self.calls) == 1:
+                return StatusResponse(400, "Invalid AQ.primary-key and AQ.secondary-key")
+            return StatusResponse(200)
+
+    MultiKeyClient.calls = []
+    monkeypatch.setattr(gemini.httpx, "AsyncClient", MultiKeyClient)
+    reply = asyncio.run(gemini.generate_content_async(
+        "AQ.primary-key",
+        "prompt",
+        api_keys=["AQ.secondary-key"],
+    ))
+
+    assert reply == "Answer"
+    assert len(MultiKeyClient.calls) == 2
+    first_url, first_options = MultiKeyClient.calls[0]
+    second_url, second_options = MultiKeyClient.calls[1]
+    assert first_url == second_url
+    assert first_options["headers"]["x-goog-api-key"] != second_options["headers"]["x-goog-api-key"]
+    assert {
+        first_options["headers"]["x-goog-api-key"],
+        second_options["headers"]["x-goog-api-key"],
+    } == {"AQ.primary-key", "AQ.secondary-key"}
+    assert "AQ.primary-key" not in caplog.text
+    assert "AQ.secondary-key" not in caplog.text
+
+
+def test_ai_guardian_accepts_user_keys_and_returns_success_after_rotation(monkeypatch):
+    class StatusResponse:
+        status_code = 200
+
+        def __init__(self, text):
+            self.text = text
+
+        def json(self):
+            if self.text:
+                return {"candidates": [{"content": {"parts": [{"text": self.text}]}}]}
+            return {"error": {"message": "Quota exceeded"}}
+
+    class UserKeyClient:
+        calls = []
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if len(self.calls) == 1:
+                response = StatusResponse("")
+                response.status_code = 429
+                return response
+            return StatusResponse("Guardian response")
+
+    UserKeyClient.calls = []
+    monkeypatch.setattr(
+        ai_guardian,
+        "get_settings",
+        lambda: SimpleNamespace(gemini_api_key="", gemini_api_keys=""),
+    )
+    monkeypatch.setattr(ai_guardian.httpx, "AsyncClient", UserKeyClient)
+    app = FastAPI()
+    app.include_router(ai_guardian.router)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/ai_guardian",
+            headers={"X-Gemini-API-Key": "AQ.user-one,AQ.user-two"},
+            json={"query": "Explain the market"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "reply": "Guardian response"}
+    assert len(UserKeyClient.calls) == 2
+    assert UserKeyClient.calls[0][1]["headers"]["x-goog-api-key"] != (
+        UserKeyClient.calls[1][1]["headers"]["x-goog-api-key"]
+    )
+    assert all("key=" not in call[0] for call in UserKeyClient.calls)
+
+
+def test_settings_accept_comma_and_semicolon_separated_gemini_keys():
+    from backend.app.config import Settings
+    from backend.app.services.gemini import configured_gemini_api_keys
+
+    settings = Settings(
+        _env_file=None,
+        gemini_api_key="AQ.primary",
+        gemini_api_keys="AQ.secondary; AQ.third, AQ.primary",
+    )
+
+    assert configured_gemini_api_keys(settings) == [
+        "AQ.primary",
+        "AQ.secondary",
+        "AQ.third",
+    ]
 
 
 def test_ai_guardian_returns_exact_gemini_http_failure(monkeypatch):

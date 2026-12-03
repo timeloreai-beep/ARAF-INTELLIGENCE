@@ -22,6 +22,7 @@ import pyotp
 from httpx import AsyncBaseTransport
 
 from ..config import get_settings
+from ..services.scheduler import INDIA_TIMEZONE
 from ..integrations.redis import RedisCache
 from ..security import decrypt_broker_session, encrypt_broker_session
 from .base import BrokerAdapter, BrokerOrderResult, BrokerQuote
@@ -535,7 +536,6 @@ class ShoonyaAdapter(BrokerAdapter):
         if isinstance(data, dict) or not isinstance(data, list):
             raise RuntimeError("Shoonya historical candle request failed")
 
-        india_tz = timezone(timedelta(hours=5, minutes=30))
         now_ms = int(now.timestamp() * 1000)
         duration_ms = interval_minutes * 60 * 1000
         candles: list[dict[str, Any]] = []
@@ -550,14 +550,14 @@ class ShoonyaAdapter(BrokerAdapter):
                     opened = None
                     for date_format in ("%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
                         try:
-                            opened = datetime.strptime(str(timestamp), date_format).replace(tzinfo=india_tz)
+                            opened = datetime.strptime(str(timestamp), date_format).replace(tzinfo=INDIA_TIMEZONE)
                             break
                         except ValueError:
                             continue
                     if opened is None:
                         opened = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
                         if opened.tzinfo is None:
-                            opened = opened.replace(tzinfo=india_tz)
+                            opened = opened.replace(tzinfo=INDIA_TIMEZONE)
                 opened_ms = int(opened.astimezone(timezone.utc).timestamp() * 1000)
                 open_price, high, low, close, volume = (
                     float(row[key]) for key in ("into", "inth", "intl", "intc", "intv")

@@ -73,7 +73,7 @@ class RiskConfig(BaseModel):
         default=10000, ge=1, le=100_000_000, allow_inf_nan=False
     )
     max_trades_per_day: int = Field(default=DEFAULT_MAX_DAILY_TRADES, ge=1, le=APEX_MAX_DAILY_SETUPS)
-    max_per_trade_risk_pct: float = Field(default=2.0, ge=0.1, le=2)
+    max_per_trade_risk_pct: float = Field(default=1.0, ge=0.1, le=1)
 
 
 class RiskPnlSync(BaseModel):

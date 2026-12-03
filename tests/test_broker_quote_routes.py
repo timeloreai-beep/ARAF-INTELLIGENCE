@@ -336,3 +336,87 @@ def test_paper_entry_fails_closed_without_position_persistence():
 
     assert first.status_code == 503
     assert first.json()["detail"]["code"] == "PAPER_POSITION_PERSISTENCE_UNAVAILABLE"
+
+
+def test_paper_entry_fills_when_broker_quote_is_offline(monkeypatch):
+    from backend.app.brokers.shoonya import ShoonyaAdapter
+
+    quote_calls = []
+    saved_positions = []
+
+    class PaperDatabase:
+        enabled = True
+
+        async def get_order(self, *_args):
+            return None
+
+        async def get_admin_control(self):
+            return SimpleNamespace(global_kill_switch=False)
+
+        async def upsert_paper_entry(self, **kwargs):
+            saved_positions.append(kwargs["position_values"])
+            return SimpleNamespace(
+                primary_applied=True,
+                backup_applied=False,
+                as_dict=lambda: {"primary_applied": True, "backup_applied": False},
+            )
+
+        async def add_audit_event(self, **_kwargs):
+            return SimpleNamespace(
+                as_dict=lambda: {"primary_applied": True, "backup_applied": False}
+            )
+
+    async def offline_quote(*_args, **_kwargs):
+        quote_calls.append(True)
+        raise RuntimeError("offline")
+
+    async def load_risk(_request, subject, guardian):
+        return guardian.get_state(subject)
+
+    async def persist_risk(_request, _subject, _state):
+        return {"postgres": {"risk": {"primary_applied": True}}}
+
+    monkeypatch.setattr(ShoonyaAdapter, "get_quote", offline_quote)
+    monkeypatch.setattr(orders, "load_risk_state", load_risk)
+    monkeypatch.setattr(orders, "persist_risk_state", persist_risk)
+    monkeypatch.setattr(
+        orders,
+        "get_settings",
+        lambda: Settings(_env_file=None, live_trading_enabled=False),
+    )
+
+    app = FastAPI()
+    app.include_router(orders.router)
+    app.state.redis = _DisabledRedis()
+    app.state.database = PaperDatabase()
+    app.state.mongo = _DisabledMongo()
+    app.state.paper_lifecycle_ready = True
+    class CachedPriceBus:
+        def get_latest(self, symbol):
+            if symbol == "RELIANCE":
+                return SimpleNamespace(price=1000, quality="STALE")
+            return None
+
+    app.state.price_feed_manager = SimpleNamespace(get_bus=lambda: CachedPriceBus())
+    app.dependency_overrides[current_subject] = lambda: "offline-paper-user"
+    app.dependency_overrides[get_risk_guardian] = RiskGuardian
+    payload = {
+        "symbol": "RELIANCE",
+        "exchange": "NSE",
+        "side": "BUY",
+        "quantity": 10,
+        "operation": "ENTRY",
+        "mode": "PAPER",
+        "stop_loss": 990,
+        "take_profit": 1040,
+        "broker_token": "1234",
+        "client_order_id": "paper-offline-001",
+    }
+
+    with TestClient(app) as client:
+        response = client.post("/orders/place", json=payload)
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["state"] == "PAPER_FILLED"
+    assert quote_calls == []
+    assert saved_positions[0]["entry_price"] == 1000

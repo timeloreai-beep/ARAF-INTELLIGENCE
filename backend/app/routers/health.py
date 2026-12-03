@@ -2,6 +2,7 @@ from fastapi import APIRouter, Request
 
 from ..config import get_settings
 from ..schemas import HealthResponse
+from ..services.gemini import configured_gemini_api_keys
 from ..services.scheduler import (
     get_india_market_status,
     get_known_holidays,
@@ -24,7 +25,7 @@ async def health(request: Request) -> HealthResponse:
         environment=settings.app_env,
         live_trading_enabled=settings.live_trading_enabled,
         binance_ws_connected=binance_ws_connected,
-        gemini_ai_configured=bool(settings.gemini_api_key.strip()),
+        gemini_ai_configured=bool(configured_gemini_api_keys(settings)),
         five_layer_confluence_enabled=settings.five_layer_confluence_enabled,
         price_feed_workers=workers,
     )

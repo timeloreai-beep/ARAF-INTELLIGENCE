@@ -5,6 +5,7 @@ import gc
 import logging
 import math
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -22,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 _YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/"
 _YAHOO_SEARCH_URL = "https://query1.finance.yahoo.com/v1/finance/search"
-_BINANCE_SPOT_URL = "https://api.binance.com"
+_BINANCE_SPOT_URL = "https://data-api.binance.vision"
 _BINANCE_FUTURES_URL = "https://fapi.binance.com"
 _SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9^.=/_-]{1,40}$")
 _INTERVALS = {"1m", "5m", "15m", "60m", "1d"}
@@ -33,6 +34,39 @@ _INDEX_SYMBOLS = {
     "BANKEX": "^BSEBANK",
     "VIX": "^INDIAVIX",
 }
+
+
+def _request_resources(request: Request | None) -> tuple[httpx.AsyncClient | None, asyncio.Semaphore | None]:
+    state = getattr(getattr(request, "app", None), "state", None)
+    return (
+        getattr(state, "http_client", None),
+        getattr(state, "external_request_semaphore", None),
+    )
+
+
+@asynccontextmanager
+async def _http_client(
+    client: httpx.AsyncClient | None,
+    timeout: httpx.Timeout,
+):
+    if client is not None:
+        yield client
+    else:
+        async with httpx.AsyncClient(timeout=timeout) as temporary:
+            yield temporary
+
+
+async def _get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+    **kwargs,
+) -> httpx.Response:
+    if semaphore is None:
+        return await client.get(url, **kwargs)
+    async with semaphore:
+        return await client.get(url, **kwargs)
 
 
 def _validate_symbol(symbol: str) -> str:
@@ -54,14 +88,22 @@ def _yahoo_symbol(symbol: str, exchange: str, supplied: str = "") -> str:
 
 
 async def _yahoo_chart(
-    symbol: str, interval: str, period: str
+    symbol: str,
+    interval: str,
+    period: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     encoded_symbol = quote(_validate_symbol(symbol), safe="")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(12)) as client:
-        response = await client.get(
+    async with _http_client(client, httpx.Timeout(12)) as active_client:
+        response = await _get(
+            active_client,
             f"{_YAHOO_CHART_URL}{encoded_symbol}",
+            semaphore=semaphore,
             params={"interval": interval, "range": period},
             headers={"User-Agent": "ARAF-INTELLIGENCE/1.0"},
+            timeout=12,
         )
     response.raise_for_status()
     payload = response.json()
@@ -102,9 +144,19 @@ async def _yahoo_chart(
 
 
 @router.get("/fx/usd-inr")
-async def usd_inr_rate(_subject: str = Depends(current_subject)) -> dict:
+async def usd_inr_rate(
+    _subject: str = Depends(current_subject),
+    request: Request = None,
+) -> dict:
     try:
-        meta, _ = await _yahoo_chart("USDINR=X", "1m", "1d")
+        client, semaphore = _request_resources(request)
+        meta, _ = await _yahoo_chart(
+            "USDINR=X",
+            "1m",
+            "1d",
+            client=client,
+            semaphore=semaphore,
+        )
         rate = float(meta.get("regularMarketPrice") or 0)
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=502, detail="USD/INR rate is unavailable") from exc
@@ -117,12 +169,26 @@ async def usd_inr_rate(_subject: str = Depends(current_subject)) -> dict:
 async def crypto_derivatives(
     symbol: str = Query(pattern=r"^[A-Z0-9]{2,20}USDT$"),
     _subject: str = Depends(current_subject),
+    request: Request = None,
 ) -> dict:
-    async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as client:
+    shared_client, semaphore = _request_resources(request)
+    async with _http_client(shared_client, httpx.Timeout(8)) as client:
         try:
             premium_response, interest_response = await asyncio.gather(
-                client.get(f"{_BINANCE_FUTURES_URL}/fapi/v1/premiumIndex", params={"symbol": symbol}),
-                client.get(f"{_BINANCE_FUTURES_URL}/fapi/v1/openInterest", params={"symbol": symbol}),
+                _get(
+                    client,
+                    f"{_BINANCE_FUTURES_URL}/fapi/v1/premiumIndex",
+                    semaphore=semaphore,
+                    params={"symbol": symbol},
+                    timeout=8,
+                ),
+                _get(
+                    client,
+                    f"{_BINANCE_FUTURES_URL}/fapi/v1/openInterest",
+                    semaphore=semaphore,
+                    params={"symbol": symbol},
+                    timeout=8,
+                ),
             )
             premium_response.raise_for_status()
             interest_response.raise_for_status()
@@ -153,10 +219,19 @@ async def crypto_derivatives(
 
 
 @router.get("/crypto/tickers")
-async def crypto_tickers(_subject: str = Depends(current_subject)) -> dict:
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as client:
+async def crypto_tickers(
+    _subject: str = Depends(current_subject),
+    request: Request = None,
+) -> dict:
+    shared_client, semaphore = _request_resources(request)
+    async with _http_client(shared_client, httpx.Timeout(10)) as client:
         try:
-            response = await client.get(f"{_BINANCE_SPOT_URL}/api/v3/ticker/24hr")
+            response = await _get(
+                client,
+                f"{_BINANCE_SPOT_URL}/api/v3/ticker/24hr",
+                semaphore=semaphore,
+                timeout=10,
+            )
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -190,6 +265,7 @@ async def search_market_instruments(
     page: int = Query(default=1, ge=1, le=500),
     pageSize: int = Query(default=50, ge=1, le=100),
     _subject: str = Depends(current_subject),
+    request: Request = None,
 ) -> dict:
     catalogue_result = None
     try:
@@ -206,11 +282,15 @@ async def search_market_instruments(
         return catalogue_result
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as client:
-            response = await client.get(
+        shared_client, semaphore = _request_resources(request)
+        async with _http_client(shared_client, httpx.Timeout(8)) as client:
+            response = await _get(
+                client,
                 _YAHOO_SEARCH_URL,
+                semaphore=semaphore,
                 params={"q": q.strip(), "quotesCount": 20, "newsCount": 0},
                 headers={"User-Agent": "ARAF-INTELLIGENCE/1.0"},
+                timeout=8,
             )
         response.raise_for_status()
         payload = response.json()
@@ -305,7 +385,14 @@ async def historical_market_candles(
     period = range if range in {"1d", "5d", "1mo", "3mo", "6mo", "1y"} else "5d"
     yahoo_symbol = _yahoo_symbol(normalized_symbol, exchange, yahooSymbol)
     try:
-        _, candles = await _yahoo_chart(yahoo_symbol, interval, period)
+        client, semaphore = _request_resources(request)
+        _, candles = await _yahoo_chart(
+            yahoo_symbol,
+            interval,
+            period,
+            client=client,
+            semaphore=semaphore,
+        )
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=502, detail="Historical market candles are unavailable") from exc
     return {"success": True, "source": "YAHOO_DELAYED", "candles": candles}
@@ -317,10 +404,18 @@ async def market_asset_details(
     exchange: str = Query(default="NSE", max_length=8),
     yahooSymbol: str = Query(default="", max_length=40),
     _subject: str = Depends(current_subject),
+    request: Request = None,
 ) -> dict:
     yahoo_symbol = _yahoo_symbol(_validate_symbol(symbol), exchange, yahooSymbol)
     try:
-        meta, candles = await _yahoo_chart(yahoo_symbol, "1d", "5d")
+        client, semaphore = _request_resources(request)
+        meta, candles = await _yahoo_chart(
+            yahoo_symbol,
+            "1d",
+            "5d",
+            client=client,
+            semaphore=semaphore,
+        )
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=502, detail="Asset details are unavailable") from exc
     return {
@@ -347,7 +442,11 @@ async def market_asset_details(
 
 
 @router.get("/public-feed")
-async def public_market_feed(_subject: str = Depends(current_subject)) -> dict:
+async def public_market_feed(
+    _subject: str = Depends(current_subject),
+    request: Request = None,
+) -> dict:
+    client, semaphore = _request_resources(request)
     symbols = {
         "nifty": ("NIFTY", "^NSEI"),
         "banknifty": ("BANKNIFTY", "^NSEBANK"),
@@ -362,7 +461,13 @@ async def public_market_feed(_subject: str = Depends(current_subject)) -> dict:
 
     async def quote(name: str, symbol: str) -> tuple[str, dict | None]:
         try:
-            meta, _ = await _yahoo_chart(symbol, "5m", "1d")
+            meta, _ = await _yahoo_chart(
+                symbol,
+                "5m",
+                "1d",
+                client=client,
+                semaphore=semaphore,
+            )
             price = float(meta.get("regularMarketPrice") or 0)
             if not math.isfinite(price) or price <= 0:
                 return name, None

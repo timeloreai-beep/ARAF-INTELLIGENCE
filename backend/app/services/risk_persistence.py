@@ -199,7 +199,7 @@ async def load_risk_state(request, subject: str, guardian: RiskGuardian) -> User
                 "max_daily_loss_amount": (
                     float(config.max_daily_loss_amount) if config else 2500
                 ),
-                "max_per_trade_risk_pct": float(config.max_per_trade_risk_pct) if config else 2.0,
+                "max_per_trade_risk_pct": float(config.max_per_trade_risk_pct) if config else 1.0,
                 "max_trades_per_day": (
                     int(config.max_trades_per_day)
                     if config

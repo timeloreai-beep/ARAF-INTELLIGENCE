@@ -111,7 +111,10 @@ class DatabaseHub:
             self.engine = create_async_engine(
                 self.primary_url,
                 pool_pre_ping=True,
+                pool_size=10,
+                max_overflow=5,
                 pool_timeout=5,
+                pool_recycle=1800,
                 connect_args={"ssl": "require", "command_timeout": 5},
             )
             self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -119,7 +122,10 @@ class DatabaseHub:
             self.backup_engine = create_async_engine(
                 self.backup_url,
                 pool_pre_ping=True,
+                pool_size=10,
+                max_overflow=5,
                 pool_timeout=5,
+                pool_recycle=1800,
                 connect_args={"ssl": "require", "command_timeout": 5},
             )
             self.backup_sessions = async_sessionmaker(

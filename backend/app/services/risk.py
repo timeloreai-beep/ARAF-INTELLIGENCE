@@ -7,8 +7,7 @@ from threading import RLock
 
 from ..config import APEX_MAX_DAILY_SETUPS, DEFAULT_MAX_DAILY_TRADES, get_settings
 from .cost_calculator import CostCalculator, VetoResult, BrokerType, SegmentType
-
-INDIA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+from .scheduler import INDIA_TIMEZONE
 
 
 def _parse_risk_expiry(value: object) -> datetime:
@@ -21,7 +20,7 @@ class UserRiskState:
     capital_inr: float = 100000
     max_daily_loss_amount: float = 2500
     max_weekly_loss_amount: float = 10000
-    max_per_trade_risk_pct: float = 2.0
+    max_per_trade_risk_pct: float = 1.0
     max_trades_per_day: int = DEFAULT_MAX_DAILY_TRADES
     daily_pnl_inr: float = 0
     weekly_pnl_inr: float = 0
@@ -60,7 +59,12 @@ class RiskGuardian:
             APEX_MAX_DAILY_SETUPS,
             settings.max_daily_trades if max_daily_trades is None else max_daily_trades,
         )
-        self.max_per_trade_risk_pct = max_per_trade_risk_pct or settings.max_per_trade_risk_pct
+        configured_risk_pct = (
+            settings.max_per_trade_risk_pct
+            if max_per_trade_risk_pct is None
+            else max_per_trade_risk_pct
+        )
+        self.max_per_trade_risk_pct = min(1.0, configured_risk_pct)
         self.max_daily_loss_amount = (
             max_daily_loss_amount or settings.max_daily_loss_amount
         )

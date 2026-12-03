@@ -3,6 +3,7 @@ import asyncio
 import gc
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,6 +55,7 @@ from .services.scheduler import (
     seconds_until_shoonya_login,
 )
 from .services.scanner import UniverseScanner
+from .services.runtime import run_cpu
 from .services.master_auditors import evaluate_market_masters, reversal_exit_verdict
 from .services.risk_persistence import load_risk_state, persist_risk_state
 from .services.intraday_exit import _intraday_exit_worker
@@ -81,6 +83,7 @@ async def _replication_worker(database: DatabaseHub) -> None:
 
 
 async def _news_poll_worker(engine: NewsEngine) -> None:
+    await asyncio.sleep(3)
     while True:
         await engine.poll_due()
         await asyncio.sleep(30)
@@ -115,7 +118,8 @@ async def _load_master_auditor_evaluation(app: FastAPI, position, shoonya: Shoon
     if len(candles) < 30:
         raise RuntimeError("Insufficient closed candles for master audit")
 
-    evaluation = await asyncio.to_thread(
+    evaluation = await run_cpu(
+        getattr(app.state, "cpu_executor", None),
         evaluate_market_masters,
         market,
         candles,
@@ -317,6 +321,7 @@ async def _coindcx_watchdog_worker(app: FastAPI) -> None:
 
 
 async def _automation_scan_worker(app: FastAPI) -> None:
+    await asyncio.sleep(10)
     database = app.state.database
     request = SimpleNamespace(app=app)
     while True:
@@ -475,7 +480,8 @@ async def _scan_master_market(app: FastAPI, market: str) -> None:
                 timeout=20,
             )
 
-        evaluation = await asyncio.to_thread(
+        evaluation = await run_cpu(
+            getattr(app.state, "cpu_executor", None),
             evaluate_market_masters,
             market,
             candles,
@@ -507,10 +513,26 @@ async def _scan_master_market(app: FastAPI, market: str) -> None:
         )
 
 
+async def _master_scan_queue_worker(app: FastAPI) -> None:
+    queue: asyncio.Queue[str] = app.state.scanner_queue
+    while True:
+        market = await queue.get()
+        try:
+            await _scan_master_market(app, market)
+        finally:
+            queue.task_done()
+
+
 async def _universe_master_scan_worker(app: FastAPI) -> None:
+    await asyncio.sleep(8)
+    queue: asyncio.Queue[str] = app.state.scanner_queue
     while True:
         try:
-            await _run_master_scan_cycle(app)
+            await queue.put("CRYPTO")
+            await asyncio.sleep(3)
+            await queue.put("INDIA")
+            await queue.join()
+            gc.collect()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -530,6 +552,21 @@ async def _run_master_scan_cycle(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(15),
+        limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+        headers={"User-Agent": "ARAF-Intelligence/1.0"},
+    )
+    app.state.external_request_semaphore = asyncio.Semaphore(10)
+    app.state.cpu_executor = ThreadPoolExecutor(
+        max_workers=4,
+        thread_name_prefix="araf-cpu",
+    )
+    app.state.scanner_queue = asyncio.Queue(maxsize=2)
+    instrument_catalogue.configure_runtime(
+        app.state.http_client,
+        app.state.external_request_semaphore,
+    )
     catalogue_task = instrument_catalogue.start_background_refresh()
     app.state.redis = RedisCache()
     app.state.database = DatabaseHub()
@@ -552,7 +589,10 @@ async def lifespan(app: FastAPI):
             state="STARTING",
             updated_at=startup_timestamp,
         )
-    app.state.universe_scanner = UniverseScanner()
+    app.state.universe_scanner = UniverseScanner(
+        http_client=app.state.http_client,
+        request_semaphore=app.state.external_request_semaphore,
+    )
     app.state.paper_lifecycle_ready = False
     app.state.news_engine = NewsEngine(
         get_settings(),
@@ -560,6 +600,8 @@ async def lifespan(app: FastAPI):
         database=app.state.database,
         mongo=app.state.mongo,
         firebase=app.state.firebase,
+        http_client=app.state.http_client,
+        request_semaphore=app.state.external_request_semaphore,
     )
     app.state.auto_trade_enabled = False
     # Initialize price feed manager
@@ -599,6 +641,7 @@ async def lifespan(app: FastAPI):
         and app.state.database.enabled
         else None
     )
+    scanner_queue_task = asyncio.create_task(_master_scan_queue_worker(app))
     universe_master_scan_task = asyncio.create_task(_universe_master_scan_worker(app))
     shoonya_login_task = (
         asyncio.create_task(_shoonya_login_worker(app))
@@ -646,6 +689,7 @@ async def lifespan(app: FastAPI):
             coindcx_watchdog_task,
             automation_task,
             universe_master_scan_task,
+            scanner_queue_task,
             telegram_task,
             intraday_exit_task,
         ):
@@ -681,6 +725,9 @@ async def lifespan(app: FastAPI):
         await app.state.redis.close()
         await app.state.database.close()
         app.state.mongo.close()
+        instrument_catalogue.configure_runtime(None, None)
+        await app.state.http_client.aclose()
+        await asyncio.to_thread(app.state.cpu_executor.shutdown, wait=True)
 
 
 settings = get_settings()

@@ -1,3 +1,4 @@
+import asyncio
 from collections import deque
 from datetime import datetime, timezone
 
@@ -7,6 +8,7 @@ from fastapi.responses import JSONResponse
 from ..dependencies import current_subject
 from ..quant.engines import analyze_quant_features, evaluate_engine_suite
 from ..schemas import EngineEvaluationRequest
+from ..services.runtime import run_cpu
 
 router = APIRouter(prefix="/engines", tags=["engines"])
 _replay_journal: deque[dict] = deque(maxlen=40)
@@ -15,12 +17,16 @@ _replay_journal: deque[dict] = deque(maxlen=40)
 @router.post("/evaluate")
 async def evaluate_engines(
     payload: EngineEvaluationRequest,
+    request: Request,
     subject: str = Depends(current_subject),
 ) -> dict:
     data = payload.model_dump(mode="json")
     try:
-        report = evaluate_engine_suite(data)
-        quant_features = analyze_quant_features(data["candles"])
+        executor = getattr(request.app.state, "cpu_executor", None)
+        report, quant_features = await asyncio.gather(
+            run_cpu(executor, evaluate_engine_suite, data),
+            run_cpu(executor, analyze_quant_features, data["candles"]),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

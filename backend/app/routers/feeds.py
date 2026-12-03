@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Set
 from urllib.parse import quote
@@ -52,6 +53,22 @@ _YAHOO_INTERVAL_MS = {
 }
 _BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 _COINDCX_CANDLES_URL = "https://public.coindcx.com/market_data/candles"
+
+
+@asynccontextmanager
+async def _http_client(request: Request | None, timeout: httpx.Timeout):
+    state = getattr(getattr(request, "app", None), "state", None)
+    client = getattr(state, "http_client", None)
+    if client is not None:
+        yield client
+    else:
+        async with httpx.AsyncClient(timeout=timeout, headers=_BROWSER_HEADERS) as client:
+            yield client
+
+
+def _feed_semaphore(request: Request | None) -> asyncio.Semaphore:
+    state = getattr(getattr(request, "app", None), "state", None)
+    return getattr(state, "external_request_semaphore", None) or asyncio.Semaphore(10)
 
 
 @router.get("/search")
@@ -160,6 +177,7 @@ async def _crypto_candles(client: httpx.AsyncClient, symbol: str, interval: str)
         response = await client.get(
             _BINANCE_KLINES_URL,
             params={"symbol": symbol, "interval": interval, "limit": 500},
+            headers=_BROWSER_HEADERS,
         )
         response.raise_for_status()
         candles = _closed_binance_candles(response.json(), now_ms)
@@ -238,6 +256,7 @@ async def _yahoo_candles(
             response = await client.get(
                 f"{url}{ticker}",
                 params={"interval": interval, "range": period},
+                headers=_BROWSER_HEADERS,
             )
             response.raise_for_status()
             candles = _closed_yahoo_candles(response.json())
@@ -320,6 +339,7 @@ async def _nse_index_candles(
 
 @router.get("/candles")
 async def historical_candles(
+    request: Request = None,
     symbol: str = Query(min_length=1, max_length=40),
     timeframe: str = Query(default="15m", max_length=8),
     requested_interval: str | None = Query(default=None, alias="interval", max_length=8),
@@ -341,10 +361,9 @@ async def historical_candles(
         if interval not in _BINANCE_INTERVALS or not symbol.isalnum():
             raise HTTPException(status_code=422, detail="Unsupported crypto candle symbol or timeframe")
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(12), headers=_BROWSER_HEADERS
-            ) as client:
-                source, candles = await _crypto_candles(client, symbol, interval)
+            async with _http_client(request, httpx.Timeout(12)) as client:
+                async with _feed_semaphore(request):
+                    source, candles = await _crypto_candles(client, symbol, interval)
         except (RuntimeError, httpx.HTTPError, ValueError) as exc:
             logger.warning("Crypto candles unavailable for %s: %s", symbol, type(exc).__name__)
             raise HTTPException(status_code=502, detail="Crypto candles are unavailable") from exc
@@ -368,19 +387,18 @@ async def historical_candles(
         suffix = "BO" if exchange.upper() == "BSE" else "NS"
         yahoo_ticker = f"{symbol}.{suffix}"
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(12), headers=_BROWSER_HEADERS
-        ) as client:
-            try:
-                provider, candles = await _yahoo_candles(
-                    client, yahoo_ticker, interval, period
-                )
-            except (RuntimeError, httpx.HTTPError, ValueError):
-                if yahoo_ticker not in _NSE_INDEX_NAMES or interval not in _YAHOO_INTERVAL_MS:
-                    raise
-                provider, candles = await _nse_index_candles(
-                    client, yahoo_ticker, interval
-                )
+        async with _http_client(request, httpx.Timeout(12)) as client:
+            async with _feed_semaphore(request):
+                try:
+                    provider, candles = await _yahoo_candles(
+                        client, yahoo_ticker, interval, period
+                    )
+                except (RuntimeError, httpx.HTTPError, ValueError):
+                    if yahoo_ticker not in _NSE_INDEX_NAMES or interval not in _YAHOO_INTERVAL_MS:
+                        raise
+                    provider, candles = await _nse_index_candles(
+                        client, yahoo_ticker, interval
+                    )
     except (RuntimeError, httpx.HTTPError, ValueError, TypeError) as exc:
         logger.warning("Historical market candles unavailable for %s: %s", symbol, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Historical market candles are unavailable") from exc

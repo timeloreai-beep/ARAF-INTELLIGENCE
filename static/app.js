@@ -462,7 +462,7 @@ function loadLocalRiskConfig() {
         const fields = {
             riskCapitalInput: saved.capital_inr,
             riskMaxDailyLossAmount: savedLossAmount,
-            riskPerTradePctInput: saved.max_per_trade_risk_pct,
+            riskPerTradePctInput: Math.min(1, Number(saved.max_per_trade_risk_pct || 1)),
             riskMaxTradesSelect: Math.min(1000, Math.max(1, Number(saved.max_trades_per_day || 3)))
         };
         Object.entries(fields).forEach(([id, value]) => {
@@ -699,13 +699,13 @@ function checkHardKillSwitchLock() {
     if (hasFastApiSession() && (!serverRiskStateLoaded || riskPnlSyncFailed)) {
         setRiskControlsDisabled(true);
         const hud = document.getElementById("hudUserStatusText");
-        if (hud) hud.textContent = "Server risk status unavailable — entries blocked";
-        return true;
+        if (hud) hud.textContent = "Paper entries require server-side risk verification";
+        return false;
     }
     if (riskPnlSyncFailed) {
         const hud = document.getElementById("hudUserStatusText");
-        if (hud) hud.textContent = "Risk P&L sync unavailable — entries blocked";
-        return true;
+        if (hud) hud.textContent = "Paper entries require server-side risk verification";
+        return false;
     }
     if (SESSION_VAULT.serverRiskState?.isHardLocked === true) {
         applyHardLockUi(SESSION_VAULT.serverRiskState.dailyPnlInr || getActiveDailyLossLimitInr());
@@ -803,11 +803,14 @@ async function saveUserRiskConfig() {
     const capitalInr = Number(document.getElementById("riskCapitalInput")?.value || 100000);
     const maxDailyLossAmount = Number(document.getElementById("riskMaxDailyLossAmount")?.value || 2500);
     const maxTradesPerDay = Number(document.getElementById("riskMaxTradesSelect")?.value || 3);
-    const maxPerTradeRiskPct = Number(document.getElementById("riskPerTradePctInput")?.value || 1);
+    const riskPctInput = document.getElementById("riskPerTradePctInput");
+    const maxPerTradeRiskPct = Math.min(1, Number(riskPctInput?.value || 1));
+    if (riskPctInput && Number(riskPctInput.value) > 1) riskPctInput.value = "1";
     if (![capitalInr, maxDailyLossAmount, maxTradesPerDay, maxPerTradeRiskPct].every(Number.isFinite)
         || maxDailyLossAmount < 1 || maxDailyLossAmount > 100000000
+        || maxPerTradeRiskPct < 0.1
         || !Number.isInteger(maxTradesPerDay) || maxTradesPerDay < 1 || maxTradesPerDay > 1000) {
-        alert("Enter a daily loss amount from ₹1 to ₹10 crore and max daily trades between 1 and 1,000.");
+        alert("Enter a daily loss amount from ₹1 to ₹10 crore, per-trade risk from 0.1% to 1%, and max daily trades between 1 and 1,000.");
         return;
     }
 
@@ -839,15 +842,15 @@ function calculateSafeQtySuggestion() {
     const symbol = document.getElementById("tradeOrderSymbol")?.value;
     const canonical = resolveCanonicalInstrument(symbol);
     const asset = MASTER_ASSETS.find(a => a.orderKey === symbol) || DYNAMIC_SCAN_CACHE.find(a => a.orderKey === symbol);
-    const ltp = asset?.priceNum || asset?.price || 0;
+    const ltp = getLastKnownPaperPrice(asset);
     const hintEl = document.getElementById("riskSafeQtyHint");
     if (!hintEl) return;
 
     const slVal = Number(document.getElementById("tradeSlPriceInput")?.value);
     const capInr = Number(document.getElementById("riskCapitalInput")?.value) || SESSION_VAULT.serverRiskState?.capitalInr || 100000;
-    const configuredRiskPct = Number(document.getElementById("riskPerTradePctInput")?.value)
+    const configuredRiskPct = Math.min(1, Number(document.getElementById("riskPerTradePctInput")?.value)
         || SESSION_VAULT.serverRiskState?.maxPerTradeRiskPct
-        || 1;
+        || 1);
     const riskBudgetInr = capInr * configuredRiskPct / 100;
 
     if (!canonical || ltp <= 0 || !Number.isFinite(slVal) || slVal <= 0 || Math.abs(ltp - slVal) === 0) {
@@ -864,11 +867,19 @@ function calculateSafeQtySuggestion() {
 
     const rawQty = riskBudgetInr / riskPerUnitInr;
     if (canonical.broker === "SHOONYA") {
-        const lots = Math.max(1, Math.floor(rawQty / canonical.lotSize));
+        const lots = Math.floor(rawQty / canonical.lotSize);
+        if (lots < 1) {
+            hintEl.textContent = "Safe Qty: Risk cap is below one lot";
+            return;
+        }
         hintEl.textContent = `Safe Qty: ${lots * canonical.lotSize} (Budget ₹${Math.round(riskBudgetInr)})`;
     } else {
         const maxCap = canonical.maxQty || 10;
-        const finalCalculated = Math.min(maxCap, Math.max(canonical.lotSize, Number(rawQty.toFixed(4))));
+        const finalCalculated = Math.min(maxCap, Number(rawQty.toFixed(4)));
+        if (finalCalculated < canonical.lotSize) {
+            hintEl.textContent = "Safe Qty: Risk cap is below minimum quantity";
+            return;
+        }
         hintEl.textContent = `Safe Qty: ${finalCalculated} (Budget ₹${Math.round(riskBudgetInr)})`;
     }
 }
@@ -2248,6 +2259,59 @@ function calculateDynamicSupportResistance(high, low, close) {
     return { pivot: P.toFixed(2), r1: R1.toFixed(2), s1: S1.toFixed(2) };
 }
 
+function getCachedPaperBars(asset) {
+    const stored = QUANT_FEATURE_STORE.candlesByTf[asset?.id]?.["15m"];
+    if (Array.isArray(stored) && stored.length) return stored;
+    const history = SESSION_VAULT.localCandleHistory[asset?.id];
+    return Array.isArray(history) ? history : [];
+}
+
+function getLastKnownPaperPrice(asset) {
+    const bars = getCachedPaperBars(asset);
+    const lastBar = bars.length ? bars[bars.length - 1] : null;
+    const candidates = [
+        asset?.priceNum,
+        asset?.lastPrice,
+        lastBar?.close,
+        asset?.price
+    ];
+    for (const candidate of candidates) {
+        const price = typeof candidate === "string"
+            ? Number(candidate.replace(/[^\d.-]/g, ""))
+            : Number(candidate);
+        if (Number.isFinite(price) && price > 0) return price;
+    }
+    return 0;
+}
+
+function getCachedPaperAtr(asset) {
+    const bars = getCachedPaperBars(asset).filter(bar =>
+        Number.isFinite(Number(bar?.high))
+        && Number.isFinite(Number(bar?.low))
+        && Number.isFinite(Number(bar?.close))
+    );
+    if (bars.length < 2) return null;
+    const start = Math.max(1, bars.length - 14);
+    let total = 0;
+    let count = 0;
+    for (let index = start; index < bars.length; index += 1) {
+        const bar = bars[index];
+        const previousClose = Number(bars[index - 1].close);
+        const high = Number(bar.high);
+        const low = Number(bar.low);
+        const trueRange = Math.max(
+            high - low,
+            Math.abs(high - previousClose),
+            Math.abs(low - previousClose)
+        );
+        if (Number.isFinite(trueRange) && trueRange > 0) {
+            total += trueRange;
+            count += 1;
+        }
+    }
+    return count ? total / count : null;
+}
+
 function aggregateHigherTimeframes(assetId) {
     const bars15m = QUANT_FEATURE_STORE.candlesByTf[assetId]?.["15m"] || [];
     if (!bars15m.length) return;
@@ -3612,15 +3676,24 @@ function updateOppPopupRiskPreview() {
     const opp = SESSION_VAULT.currentOppData;
     const prevEl = document.getElementById("oppPopupRiskPreview");
     if (!opp || !prevEl) return;
+    const capInr = Number(SESSION_VAULT.serverRiskState?.capitalInr)
+        || Number(document.getElementById("riskCapitalInput")?.value)
+        || 100000;
+    const riskCapInr = capInr * Math.min(
+        1,
+        Number(SESSION_VAULT.serverRiskState?.maxPerTradeRiskPct)
+            || Number(document.getElementById("riskPerTradePctInput")?.value)
+            || 1
+    ) / 100;
     if (Number.isFinite(Number(opp.riskInr))) {
-        prevEl.textContent = `R:R ${opp.rrRatio || "--"} • ₹${Math.round(Number(opp.riskInr)).toLocaleString("en-IN")}`;
+        prevEl.textContent = `R:R ${opp.rrRatio || "--"} • Risk ₹${Math.round(Number(opp.riskInr)).toLocaleString("en-IN")} / Cap ₹${Math.round(riskCapInr).toLocaleString("en-IN")}`;
         return;
     }
     const qty = Number(document.getElementById("oppPopupQtyInput")?.value || 0);
     const isCrypto = opp.orderKey.endsWith("USDT");
     const fx = isCrypto ? (FX_RATE_STATE.usdToInr || 86) : 1;
     const riskInr = Math.abs(Number(opp.entry) - Number(opp.sl)) * qty * fx;
-    prevEl.textContent = `R:R ${opp.rrRatio || "--"} • ₹${Math.round(riskInr).toLocaleString("en-IN")}`;
+    prevEl.textContent = `R:R ${opp.rrRatio || "--"} • Risk ₹${Math.round(riskInr).toLocaleString("en-IN")} / Cap ₹${Math.round(riskCapInr).toLocaleString("en-IN")}`;
 }
 
 function triggerOpportunityAlert(data) {
@@ -5293,20 +5366,32 @@ function dispatchManualDeskOrder(side) {
     }
 
     const asset = MASTER_ASSETS.find(a => a.orderKey === symbol) || DYNAMIC_SCAN_CACHE.find(a => a.orderKey === symbol);
-    const ltp = asset?.priceNum || asset?.price || 0;
+    const ltp = getLastKnownPaperPrice(asset);
     const qual = asset?.dataEnvelope?.quality || asset?.dataQuality || "OFFLINE";
 
-    if (qual === "OFFLINE" || qual === "STALE" || qual === "INVALID" || ltp <= 0) {
-        alert(`Blocked: Market feed for ${symbol} is ${qual}. New entries require fresh live/delayed feed.`);
+    if (ltp <= 0) {
+        alert(`Blocked: No positive cached price is available for ${symbol}; a safe paper entry cannot be sized.`);
         return;
     }
 
     const sr = calculateDynamicSupportResistance(asset?.high || ltp, asset?.low || ltp, ltp);
     const s1 = Number(sr.s1);
     const r1 = Number(sr.r1);
+    const atr = getCachedPaperAtr(asset);
+    const atrStop = Number.isFinite(atr) && atr > 0
+        ? side === "BUY" ? ltp - 1.5 * atr : ltp + 1.5 * atr
+        : null;
     let finalSl = side === "BUY"
-        ? (Number.isFinite(s1) && s1 > 0 && s1 < ltp ? s1 : Number((ltp * 0.994).toFixed(2)))
-        : (Number.isFinite(r1) && r1 > ltp ? r1 : Number((ltp * 1.006).toFixed(2)));
+        ? (Number.isFinite(s1) && s1 > 0 && s1 < ltp
+            ? s1
+            : Number.isFinite(atrStop) && atrStop > 0 && atrStop < ltp
+                ? atrStop
+                : Number((ltp * 0.994).toFixed(2)))
+        : (Number.isFinite(r1) && r1 > ltp
+            ? r1
+            : Number.isFinite(atrStop) && atrStop > ltp
+                ? atrStop
+                : Number((ltp * 1.006).toFixed(2)));
 
     const slInp = document.getElementById("tradeSlPriceInput");
     if (slInp) slInp.value = String(finalSl);
@@ -5314,8 +5399,8 @@ function dispatchManualDeskOrder(side) {
 
     const capInr = Number(SESSION_VAULT.serverRiskState?.capitalInr) || Number(document.getElementById("riskCapitalInput")?.value) || 100000;
     const requestedRiskPct = Number(document.getElementById("riskPerTradePctInput")?.value || 1);
-    const hardRiskPct = Number(SESSION_VAULT.serverRiskState?.maxPerTradeRiskPct || 2);
-    const effectiveRiskPct = Math.min(requestedRiskPct, hardRiskPct);
+    const hardRiskPct = Number(SESSION_VAULT.serverRiskState?.maxPerTradeRiskPct || 1);
+    const effectiveRiskPct = Math.min(requestedRiskPct, hardRiskPct, 1);
     const maxTradeRiskInr = capInr * effectiveRiskPct / 100;
     let estRiskInr = Math.abs(ltp - finalSl) * qty;
     if (canonical.broker === "COINDCX") {
@@ -5330,12 +5415,14 @@ function dispatchManualDeskOrder(side) {
         return;
     }
 
-    const mode = LIVE_AUTO_TRADING_ENABLED ? "LIVE" : "PAPER";
+    const mode = "PAPER";
     const confirmed = confirm(
         `🚨 [${mode} ORDER CONFIRMATION]\n` +
         `Instrument: ${symbol} (${canonical.exchange})\n` +
         `Side: ${side} | Qty: ${qty}\n` +
         `Protective Stop-Loss: ${finalSl}\n` +
+        `Risk: ₹${Math.round(estRiskInr).toLocaleString("en-IN")} / Cap: ₹${Math.round(maxTradeRiskInr).toLocaleString("en-IN")}\n` +
+        `${["OFFLINE", "STALE", "INVALID"].includes(qual) ? "Cached quote — simulated paper fill only.\n" : ""}` +
         `Broker: ${canonical.broker}\n\n` +
         `This action is a paper simulation; no broker order will be sent.\n\nConfirm?`
     );
@@ -5371,12 +5458,6 @@ async function dispatchLiveBrokerTrade(side, overrideSymbol = null, overrideQty 
         }
 
        const asset = MASTER_ASSETS.find(a => a.orderKey === rawSymbol) || DYNAMIC_SCAN_CACHE.find(a => a.orderKey === rawSymbol);
-        const qual = asset?.dataEnvelope?.quality || asset?.dataQuality || "OFFLINE";
-        if (opType === "ENTRY" && (qual === "OFFLINE" || qual === "STALE" || qual === "INVALID")) {
-            if (statusBox) statusBox.textContent = `Blocked: Feed is ${qual}. Wait for fresh tick.`;
-            return;
-        }
-
         let qty = overrideQty !== null ? Number(overrideQty) : Number(document.getElementById("tradeOrderQty")?.value);
         if (!Number.isFinite(qty) || qty <= 0) {
             if (statusBox) statusBox.textContent = "Invalid quantity!";
@@ -5395,7 +5476,11 @@ async function dispatchLiveBrokerTrade(side, overrideSymbol = null, overrideQty 
             qty = Math.max(canonical.lotSize, Math.round(qty / canonical.lotSize) * canonical.lotSize);
         }
 
-       const arrivalPrice = asset?.priceNum || asset?.price || 0;
+       const arrivalPrice = getLastKnownPaperPrice(asset);
+        if (opType === "ENTRY" && (!Number.isFinite(arrivalPrice) || arrivalPrice <= 0)) {
+            if (statusBox) statusBox.textContent = `Blocked: No positive cached price is available for ${rawSymbol}.`;
+            return;
+        }
         const clientOrderId = `ORD_${Date.now()}_${crypto.getRandomValues(new Uint32Array(1))[0]}`;
 
         const stopLoss = opType === "ENTRY" ? Number(orderContext?.slPrice) : null;

@@ -3,13 +3,11 @@ from __future__ import annotations
 import asyncio
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
 
 from ..brokers.base import BrokerQuote
-
-
-INDIA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+from .scheduler import INDIA_TIMEZONE
 EXPIRY_CLOSE = time(15, 30)
 MAX_OPTION_SPREAD_PCT = 2.0
 INDEX_SEGMENTS = {

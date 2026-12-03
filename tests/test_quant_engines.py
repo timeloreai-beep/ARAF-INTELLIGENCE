@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 from backend.app.quant.engines import ENGINE_METADATA, evaluate_engine_suite
 from backend.app.quant.indicators import atr, rsi, supertrend
@@ -116,7 +117,8 @@ def test_authenticated_api_handler_returns_quant_features_without_execution():
         order_key="TEST",
         candles=[_bar(0, 10, 11, 9, 10)],
     )
-    report = asyncio.run(evaluate_engines(payload, subject="test-user"))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(cpu_executor=None)))
+    report = asyncio.run(evaluate_engines(payload, request=request, subject="test-user"))
     assert report["analysisOnly"] is True
     assert report["executionEnabled"] is False
     assert report["quant_features"]["closed_candle_count"] == 1

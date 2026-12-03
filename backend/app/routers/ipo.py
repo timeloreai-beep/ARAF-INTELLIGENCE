@@ -14,7 +14,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Query
 
 from ..config import get_settings
-from ..services.gemini import GeminiAPIError
+from ..services.gemini import GeminiAPIError, configured_gemini_api_keys
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ipo", tags=["ipo"])
@@ -819,7 +819,7 @@ async def ipo_news_feed(request: Request, tl: str = Query("en")) -> dict:
     engine = getattr(request.app.state, "news_engine", None)
     translated_count = 0
     translation_errors = []
-    if language != "en" and engine and str(engine.settings.gemini_api_key or "").strip():
+    if language != "en" and engine and configured_gemini_api_keys(engine.settings):
         semaphore = asyncio.Semaphore(3)
         batch_size = 8
 

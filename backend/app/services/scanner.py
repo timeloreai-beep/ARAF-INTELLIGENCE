@@ -7,7 +7,8 @@ import logging
 import math
 import time
 
-import aiohttp
+import httpx
+from contextlib import asynccontextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,16 @@ _NSE_FALLBACK_SYMBOLS = tuple(
     LALPATHLAB SRF INDUSTOWER IDEA PNB MUTHOOTFIN MANAPPURAM ASTRAL POLYCAB
     CUMMINSIND SIEMENS ABB HAVELLS VOLTAS PAGEIND COLPAL MARICO TATACHEM PIIND
     LICI SBICARD RBLBANK AUBANK JINDALSTEL BANKINDIA IREDA RVNL IRFC NHPC OIL
-    MGL GMRINFRA MCX
+    MGL GMRINFRA MCX AARTIIND ABBOTINDIA ACC ACE AIAENG ALKEM APOLLOTYRE
+    ASHOKLEY BALKRISIND BALRAMCHIN BATAINDIA BERGEPAINT BHARATFORG BIOCON
+    BLUEDART CANFINHOME CDSL CESC CGPOWER COFORGE COROMANDEL CROMPTON DEEPAKNTR
+    DIXON ESCORTS EXIDEIND FORTIS GICRE GLENMARK GODREJIND GUJGASLTD HDFCAMC
+    HINDPETRO ICICIGI IDBI IEX INDIANB INDIAMART IRCON JSWENERGY KEI KPITTECH
+    LAURUSLABS LTF M&MFIN MRPL OBEROIRLTY OFSS POLYCAB PRESTIGE SJVN SONACOMS
+    SUNTV SUPREMEIND TATACOMM TATAINVEST TATATECH TORNTPOWER UCOBANK UJJIVANSFB
+    VBL ZYDUSLIFE 360ONE APARINDS APLAPOLLO BDL CIEINDIA CUMMINSIND HINDCOPPER
+    JUBLFOOD MANKIND MAXHEALTH METROPOLIS MFSL OLECTRA PEL PHOENIXLTD RAMCOCEM
+    SOLARINDS TATACHEM
     """.split()
 )
 _BSE_FALLBACK_SYMBOLS = (
@@ -135,9 +145,35 @@ def _fallback_crypto_universe(limit: int | None) -> list[dict]:
 
 
 class UniverseScanner:
-    def __init__(self, concurrency: int = 40) -> None:
+    def __init__(
+        self,
+        concurrency: int = 40,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        request_semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
         self.concurrency = concurrency
+        self.http_client = http_client
+        self.request_semaphore = request_semaphore
         self._universe_cache: dict[str, tuple[float, list[dict]]] = {}
+
+    @asynccontextmanager
+    async def _client(self):
+        if self.http_client is not None:
+            yield self.http_client
+            return
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15)) as client:
+            yield client
+
+    async def _request_json(self, method: str, url: str, **kwargs):
+        async with self._client() as client:
+            if self.request_semaphore is None:
+                response = await getattr(client, method)(url, **kwargs)
+            else:
+                async with self.request_semaphore:
+                    response = await getattr(client, method)(url, **kwargs)
+            response.raise_for_status()
+            return response.json()
 
     async def scan_india_tradingview(self, max_items: int | None = None) -> list[dict]:
         if max_items is not None and max_items < 1:
@@ -150,84 +186,112 @@ class UniverseScanner:
         seen_instruments: set[tuple[str, str]] = set()
         provider_total: int | None = None
         try:
-            async with aiohttp.ClientSession() as session:
-                chunk = 500
-                start = 0
-                while max_items is None or start < max_items:
-                    end = start + chunk
-                    if max_items is not None:
-                        end = min(end, max_items)
-                    payload = {
-                        "filter": [{"left": "exchange", "operation": "in_range", "right": ["NSE", "BSE"]}],
-                        "options": {"lang": "en"},
-                        "markets": ["india"],
-                        "symbols": {"query": {"types": ["stock"]}, "tickers": []},
-                        "columns": [
-                            "name", "description", "exchange", "close", "change", "volume",
-                            "relative_volume_10d_calc", "ATR", "RSI", "EMA20", "EMA50",
-                            "sector", "high", "low"
-                        ],
-                        "sort": {"sortBy": "volume", "sortOrder": "desc"},
-                        "range": [start, end - 1],
-                    }
-                    async with session.post(
-                        "https://scanner.tradingview.com/india/scan",
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as response:
-                        if response.status != 200:
-                            raise RuntimeError(
-                                f"TradingView scanner returned HTTP {response.status}"
-                            )
-                        data = await response.json()
-                    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                        raise ValueError("TradingView returned an invalid scanner response")
-                    try:
-                        advertised_total = int(data.get("totalCount"))
-                    except (TypeError, ValueError):
-                        advertised_total = 0
-                    if advertised_total > 0:
-                        provider_total = advertised_total
-                    rows = data["data"]
-                    if not rows:
+            chunk = 50
+
+            async def fetch_page(start: int, end: int) -> dict:
+                payload = {
+                    "filter": [{"left": "exchange", "operation": "in_range", "right": ["NSE", "BSE"]}],
+                    "options": {"lang": "en"},
+                    "markets": ["india"],
+                    "symbols": {"query": {"types": ["stock"]}, "tickers": []},
+                    "columns": [
+                        "name", "description", "exchange", "close", "change", "volume",
+                        "relative_volume_10d_calc", "ATR", "RSI", "EMA20", "EMA50",
+                        "sector", "high", "low"
+                    ],
+                    "sort": {"sortBy": "volume", "sortOrder": "desc"},
+                    "range": [start, end - 1],
+                }
+                data = await self._request_json(
+                    "post",
+                    "https://scanner.tradingview.com/india/scan",
+                    json=payload,
+                    timeout=15,
+                )
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise ValueError("TradingView returned an invalid scanner response")
+                return data
+
+            def add_page(data: dict) -> tuple[int, int]:
+                nonlocal provider_total
+                try:
+                    advertised_total = int(data.get("totalCount"))
+                except (TypeError, ValueError):
+                    advertised_total = 0
+                if advertised_total > 0:
+                    provider_total = advertised_total
+                rows = data["data"]
+                page_added = 0
+                for row in rows:
+                    values = row.get("d", [])
+                    if len(values) < 14:
+                        continue
+                    ticker = str(row.get("s", "")).upper()
+                    exchange = str(values[2] or ("BSE" if ticker.startswith("BSE:") else "NSE")).upper()
+                    symbol = str(values[0] or ticker.split(":")[-1]).upper()
+                    key = (exchange, symbol)
+                    if key in seen_instruments:
+                        continue
+                    seen_instruments.add(key)
+                    page_added += 1
+                    price = float(values[3] or 0)
+                    volume = float(values[5] or 0)
+                    all_items.append({
+                        "symbol": symbol,
+                        "exchange": exchange,
+                        "name": str(values[1] or symbol),
+                        "price": price,
+                        "change_pct": float(values[4] or 0),
+                        "volume": volume,
+                        "rvol": values[6],
+                        "atr": values[7],
+                        "rsi": values[8],
+                        "sector": str(values[11] or "Unclassified"),
+                        "high": float(values[12] or price),
+                        "low": float(values[13] or price),
+                    })
+                return len(rows), page_added
+
+            first_end = min(chunk, max_items) if max_items is not None else chunk
+            first_page = await fetch_page(0, first_end)
+            first_count, first_added = add_page(first_page)
+            start = first_end
+            stop = first_count == 0 or first_added == 0
+            if provider_total is None and first_count < first_end:
+                stop = True
+
+            while not stop and (max_items is None or start < max_items):
+                page_limit = min(provider_total, max_items) if (
+                    provider_total is not None and max_items is not None
+                ) else provider_total if provider_total is not None else max_items
+                if page_limit is not None:
+                    remaining = page_limit - start
+                    if remaining <= 0:
                         break
-                    page_added = 0
-                    for row in rows:
-                        values = row.get("d", [])
-                        if len(values) < 14:
-                            continue
-                        ticker = str(row.get("s", "")).upper()
-                        exchange = str(values[2] or ("BSE" if ticker.startswith("BSE:") else "NSE")).upper()
-                        symbol = str(values[0] or ticker.split(":")[-1]).upper()
-                        key = (exchange, symbol)
-                        if key in seen_instruments:
-                            continue
-                        seen_instruments.add(key)
-                        page_added += 1
-                        price = float(values[3] or 0)
-                        volume = float(values[5] or 0)
-                        all_items.append({
-                            "symbol": symbol,
-                            "exchange": exchange,
-                            "name": str(values[1] or symbol),
-                            "price": price,
-                            "change_pct": float(values[4] or 0),
-                            "volume": volume,
-                            "rvol": values[6],
-                            "atr": values[7],
-                            "rsi": values[8],
-                            "sector": str(values[11] or "Unclassified"),
-                            "high": float(values[12] or price),
-                            "low": float(values[13] or price),
-                        })
-                    start = end
-                    if page_added == 0:
+                    page_count = min(5, math.ceil(remaining / chunk))
+                else:
+                    page_count = 5
+                starts = [start + index * chunk for index in range(page_count)]
+                ends = [
+                    min(page_start + chunk, page_limit)
+                    if page_limit is not None
+                    else page_start + chunk
+                    for page_start in starts
+                ]
+                pages = await asyncio.gather(
+                    *(fetch_page(page_start, page_end) for page_start, page_end in zip(starts, ends))
+                )
+                for data, page_start, page_end in zip(pages, starts, ends):
+                    page_count_received, page_added = add_page(data)
+                    if page_count_received == 0 or page_added == 0:
+                        stop = True
                         break
-                    if provider_total is not None and start >= provider_total:
-                        break
-                    if provider_total is None and len(rows) < chunk:
-                        break
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
+                    if provider_total is None and page_count_received < page_end - page_start:
+                        stop = True
+                start += page_count * chunk
+                if provider_total is not None and start >= provider_total:
+                    break
+        except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
             logger.warning(
                 "TradingView India scan unavailable; using seeded candidate universe: %s",
                 type(exc).__name__,
@@ -262,7 +326,7 @@ class UniverseScanner:
         for name, fetch in providers:
             try:
                 universe = await fetch(limit)
-            except (aiohttp.ClientError, asyncio.TimeoutError, TypeError, ValueError) as exc:
+            except (httpx.HTTPError, asyncio.TimeoutError, TypeError, ValueError) as exc:
                 last_error = exc
                 logger.warning("Crypto scanner provider %s failed: %s", name, exc)
                 continue
@@ -285,13 +349,11 @@ class UniverseScanner:
         return await self.scan_crypto(limit)
 
     async def _scan_crypto_binance(self, limit: int | None) -> list[dict]:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                _BINANCE_TICKER_24HR_URL,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                response.raise_for_status()
-                rows = await response.json()
+        rows = await self._request_json(
+            "get",
+            _BINANCE_TICKER_24HR_URL,
+            timeout=15,
+        )
         if not isinstance(rows, list):
             raise ValueError("Binance returned an invalid crypto ticker payload")
         items = []
@@ -331,29 +393,27 @@ class UniverseScanner:
     async def _scan_crypto_coingecko(self, limit: int | None) -> list[dict]:
         page_size = 250 if limit is None else min(max(limit, 1), 250)
         rows = []
-        async with aiohttp.ClientSession() as session:
-            page = 1
-            while True:
-                async with session.get(
-                    "https://api.coingecko.com/api/v3/coins/markets",
-                    params={
-                        "vs_currency": "usd",
-                        "order": "market_cap_desc",
-                        "per_page": page_size,
-                        "page": page,
-                        "sparkline": "false",
-                        "price_change_percentage": "24h",
-                    },
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as response:
-                    response.raise_for_status()
-                    page_rows = await response.json()
-                if not isinstance(page_rows, list):
-                    raise ValueError("CoinGecko returned an invalid crypto market payload")
-                rows.extend(page_rows)
-                if limit is not None or len(page_rows) < page_size:
-                    break
-                page += 1
+        page = 1
+        while True:
+            page_rows = await self._request_json(
+                "get",
+                "https://api.coingecko.com/api/v3/coins/markets",
+                params={
+                    "vs_currency": "usd",
+                    "order": "market_cap_desc",
+                    "per_page": page_size,
+                    "page": page,
+                    "sparkline": "false",
+                    "price_change_percentage": "24h",
+                },
+                timeout=15,
+            )
+            if not isinstance(page_rows, list):
+                raise ValueError("CoinGecko returned an invalid crypto market payload")
+            rows.extend(page_rows)
+            if limit is not None or len(page_rows) < page_size:
+                break
+            page += 1
         if not isinstance(rows, list):
             raise ValueError("CoinGecko returned an invalid crypto market payload")
 
@@ -387,14 +447,12 @@ class UniverseScanner:
         return items if limit is None else items[:limit]
 
     async def _scan_crypto_coinpaprika(self, limit: int | None) -> list[dict]:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                "https://api.coinpaprika.com/v1/tickers",
-                params={"quotes": "USD"},
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                response.raise_for_status()
-                rows = await response.json()
+        rows = await self._request_json(
+            "get",
+            "https://api.coinpaprika.com/v1/tickers",
+            params={"quotes": "USD"},
+            timeout=15,
+        )
         if not isinstance(rows, list):
             raise ValueError("Coinpaprika returned an invalid crypto ticker payload")
 
@@ -469,19 +527,17 @@ class UniverseScanner:
         start_time = end_time - interval_ms * count
         if interval == "5m":
             start_time = (end_time // interval_ms) * interval_ms - interval_ms * count
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                "https://public.coindcx.com/market_data/candles",
-                params={
-                    "pair": pair,
-                    "interval": request_interval,
-                    "startTime": start_time,
-                    "endTime": end_time,
-                },
-                timeout=aiohttp.ClientTimeout(total=12),
-            ) as response:
-                response.raise_for_status()
-                payload = await response.json()
+        payload = await self._request_json(
+            "get",
+            "https://public.coindcx.com/market_data/candles",
+            params={
+                "pair": pair,
+                "interval": request_interval,
+                "startTime": start_time,
+                "endTime": end_time,
+            },
+            timeout=12,
+        )
 
         rows = payload.get("data", payload.get("candles")) if isinstance(payload, dict) else payload
         if not isinstance(rows, list):

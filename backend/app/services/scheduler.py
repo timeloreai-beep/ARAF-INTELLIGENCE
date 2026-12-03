@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 import holidays
 
 from ..config import get_settings
 
 
-INDIA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
 SHOONYA_LOGIN_TIME = time(8, 45)
 
 
@@ -125,6 +126,7 @@ def get_india_market_status(now: datetime | None = None) -> dict:
         "state": state,
         "reason": reason,
         "exchange": "NSE/BSE",
+        "timezone": "Asia/Kolkata",
         "current_time_ist": current.isoformat(),
         "next_open_ist": _next_market_open(current).isoformat() if not (is_holiday and is_weekend and state == "CLOSED_HOLIDAY") else None,
     }

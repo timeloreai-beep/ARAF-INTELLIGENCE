@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,16 +36,25 @@ _INDEX_YAHOO_SYMBOLS = {
     "SENSEX": "^BSESN",
 }
 _SCRIP_EXCHANGES = ("NSE", "BSE", "NFO", "BFO")
-_BATCH_SIZE = 1000
+_BATCH_SIZE = 50
+_SQLITE_CONNECTIONS = threading.local()
 
 
 def _connection(db_path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(db_path, timeout=5)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA cache_size=-4096")
-    connection.execute("PRAGMA temp_store=FILE")
-    connection.execute("PRAGMA mmap_size=0")
+    connections = getattr(_SQLITE_CONNECTIONS, "by_path", None)
+    if connections is None:
+        connections = {}
+        _SQLITE_CONNECTIONS.by_path = connections
+    key = str(db_path.resolve())
+    connection = connections.get(key)
+    if connection is None:
+        connection = sqlite3.connect(db_path, timeout=5)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA cache_size=-4096")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute("PRAGMA mmap_size=0")
+        connections[key] = connection
     return connection
 
 
@@ -171,11 +182,39 @@ class InstrumentCatalogue:
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else _PROJECT_ROOT / "data" / "catalogue.sqlite"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.http_client: httpx.AsyncClient | None = None
+        self.request_semaphore: asyncio.Semaphore | None = None
         self._fts_enabled = self._initialize_database()
         self._status = "seed"
         self._loaded_at = 0.0
         self._lock = asyncio.Lock()
         self._refresh_task: asyncio.Task | None = None
+
+    def configure_runtime(
+        self,
+        http_client: httpx.AsyncClient | None,
+        request_semaphore: asyncio.Semaphore | None,
+    ) -> None:
+        self.http_client = http_client
+        self.request_semaphore = request_semaphore
+
+    @asynccontextmanager
+    async def _client(self):
+        if self.http_client is not None:
+            yield self.http_client
+            return
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12)) as client:
+            yield client
+
+    async def _get_json(self, url: str) -> Any:
+        async with self._client() as client:
+            if self.request_semaphore is None:
+                response = await client.get(url)
+            else:
+                async with self.request_semaphore:
+                    response = await client.get(url)
+            response.raise_for_status()
+            return response.json()
 
     def _initialize_database(self) -> bool:
         with _connection(self.db_path) as connection:
@@ -192,12 +231,23 @@ class InstrumentCatalogue:
                     kind TEXT NOT NULL,
                     UNIQUE(exchange, symbol)
                 );
-                CREATE INDEX IF NOT EXISTS idx_instruments_symbol
-                    ON instruments(symbol);
-                CREATE INDEX IF NOT EXISTS idx_instruments_name
-                    ON instruments(name);
                 """
             )
+            existing_indexes = {
+                row["name"]
+                for row in connection.execute("PRAGMA index_list(instruments)")
+            }
+            for name, previous_name, column in (
+                ("idx_symbol", "idx_instruments_symbol", "symbol"),
+                ("idx_name", "idx_instruments_name", "name"),
+            ):
+                if name in existing_indexes:
+                    continue
+                if previous_name in existing_indexes:
+                    connection.execute(f"DROP INDEX {previous_name}")
+                connection.execute(
+                    f"CREATE INDEX {name} ON instruments({column})"
+                )
             fts_enabled = True
             try:
                 connection.executescript(
@@ -319,20 +369,14 @@ class InstrumentCatalogue:
             self._loaded_at = time.monotonic()
 
     async def _load_binance(self) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(12)) as client:
-            response = await client.get(self.BINANCE_INFO_URL)
-            response.raise_for_status()
-            payload = response.json()
+        payload = await self._get_json(self.BINANCE_INFO_URL)
         symbols = payload.get("symbols") if isinstance(payload, dict) else None
         if not isinstance(symbols, list):
             raise ValueError("Binance exchange information is invalid")
         return [row for row in symbols if isinstance(row, dict) and row.get("symbol")]
 
     async def _load_coindcx(self) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(12)) as client:
-            response = await client.get(self.COINDCX_MARKETS_URL)
-            response.raise_for_status()
-            payload = response.json()
+        payload = await self._get_json(self.COINDCX_MARKETS_URL)
         if not isinstance(payload, list):
             raise ValueError("CoinDCX markets response is invalid")
         return [row for row in payload if isinstance(row, dict)]

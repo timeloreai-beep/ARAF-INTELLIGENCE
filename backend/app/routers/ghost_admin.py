@@ -35,8 +35,10 @@ from ..schemas import (
 )
 from ..security import create_ghost_admin_token
 from ..services.telegram_payments import send_payment_proof
+from ..services.gemini import configured_gemini_api_keys
 from ..services.risk import RiskGuardian
 from ..services.risk_persistence import load_risk_state, persist_risk_state
+from ..services.scheduler import INDIA_TIMEZONE as _INDIA_TIMEZONE
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin/ghost", tags=["ghost-admin"])
@@ -67,7 +69,6 @@ def _master_control_status(request: Request) -> tuple[dict[str, bool], dict]:
 _MAX_LOGIN_FAILURES = 5
 _LOGIN_WINDOW_SECONDS = 900
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_INDIA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 _DEFAULT_MONTHLY_FEE_INR = 299
 _APPROVED_KYC_STATUSES = {"APPROVED", "VERIFIED_COMPLIANT"}
 
@@ -165,7 +166,7 @@ async def get_control(
             "max_daily_loss_amount": settings.max_daily_loss_amount,
         },
         "live_trading_enabled": settings.live_trading_enabled,
-        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "gemini_ai_configured": bool(configured_gemini_api_keys(settings)),
         "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
         "master_statuses": master_statuses,
         "master_status_details": master_status_details,
@@ -533,7 +534,7 @@ async def activation_control(request: Request) -> dict:
             "max_daily_loss_amount": settings.max_daily_loss_amount,
         },
         "live_trading_enabled": settings.live_trading_enabled,
-        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "gemini_ai_configured": bool(configured_gemini_api_keys(settings)),
         "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
         "master_statuses": master_statuses,
         "master_status_details": details,
@@ -900,14 +901,14 @@ async def integration_health(
     price_feed_manager = getattr(request.app.state, "price_feed_manager", None)
     workers = price_feed_manager.get_worker_stats() if price_feed_manager else []
     news_providers = dict(news["providers"])
-    news_providers["gemini"] = bool(settings.gemini_api_key.strip())
+    news_providers["gemini"] = bool(configured_gemini_api_keys(settings))
     return {
         "success": True,
         "checked_at": datetime.now(timezone.utc),
         "services": services,
         "news_providers": news_providers,
         "live_trading_enabled": settings.live_trading_enabled,
-        "gemini_ai_configured": bool(settings.gemini_api_key.strip()),
+        "gemini_ai_configured": bool(configured_gemini_api_keys(settings)),
         "five_layer_confluence_enabled": settings.five_layer_confluence_enabled,
         "price_feed_workers": workers,
     }

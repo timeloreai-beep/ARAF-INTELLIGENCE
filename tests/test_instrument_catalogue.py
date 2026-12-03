@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -14,6 +15,19 @@ def _catalogue_app():
     app.include_router(terminal.router)
     app.dependency_overrides[current_subject] = lambda: "catalogue-test-user"
     return app
+
+
+def test_catalogue_creates_symbol_and_name_search_indexes(tmp_path):
+    database_path = tmp_path / "catalogue.sqlite"
+    InstrumentCatalogue(database_path)
+
+    with sqlite3.connect(database_path) as connection:
+        indexes = {
+            row[1]
+            for row in connection.execute("PRAGMA index_list(instruments)")
+        }
+
+    assert {"idx_symbol", "idx_name"}.issubset(indexes)
 
 
 def test_search_api_uses_complete_local_catalogue(monkeypatch, tmp_path):
@@ -204,3 +218,51 @@ def test_deep_scan_returns_static_candidate_queue_and_exchange_counts(monkeypatc
     assert data["source"] == "STATIC_SEED_CANDIDATES"
     assert data["items"][0]["symbol"] == "NSE:EQ0"
     assert data["items"][0]["orderKey"] == "EQ0"
+
+
+def test_deep_scan_reports_nse_bse_crypto_counts_without_false_coverage_gap(monkeypatch):
+    app = _catalogue_app()
+
+    class Scanner:
+        async def scan_india_tradingview(self, _limit):
+            return [
+                {
+                    "symbol": f"EQ{index}",
+                    "exchange": "NSE" if index < 204 else "BSE",
+                    "eligible": True,
+                    "price": 0,
+                    "data_source": "STATIC_CANDIDATE_QUEUE",
+                }
+                for index in range(222)
+            ]
+
+        async def scan_crypto(self, _limit):
+            return [{
+                "symbol": "BTCUSDT",
+                "exchange": "COINDCX",
+                "eligible": True,
+                "price": 65000,
+                "high": 66000,
+                "low": 64000,
+            }]
+
+    app.state.universe_scanner = Scanner()
+
+    async def coverage():
+        return {
+            "catalogueSize": 0,
+            "catalogueCounts": {},
+            "catalogueStatus": "fallback",
+        }
+
+    monkeypatch.setattr(terminal.instrument_catalogue, "coverage", coverage)
+    with TestClient(app) as client:
+        india = client.get("/api/market/deep-scan", params={"market": "INDIA"}).json()
+        crypto = client.get("/api/market/deep-scan", params={"market": "CRYPTO"}).json()
+
+    assert india["nseCount"] == 204
+    assert india["bseCount"] == 18
+    assert india["coverageGap"] == 0
+    assert len(india["items"]) == 222
+    assert crypto["cryptoCount"] == 1
+    assert len(crypto["items"]) == 1

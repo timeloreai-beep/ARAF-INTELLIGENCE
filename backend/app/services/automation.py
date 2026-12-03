@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .cost_calculator import CostCalculator, BrokerType, SegmentType, CostBreakdown
+from .scheduler import INDIA_TIMEZONE
 
 
 OPPORTUNITY_TTL_SECONDS = 15
@@ -20,12 +21,13 @@ def calculate_trade_plan(
     capital_inr: float,
     daily_budget_inr: float,
     used_budget_inr: float = 0,
-    max_risk_pct: float = 2,
+    max_risk_pct: float = 1,
     fx_to_inr: float = 1,
     lot_size: float = 1,
     strategy_stop: float | None = None,
     strategy_target: float | None = None,
 ) -> dict[str, float] | None:
+    max_risk_pct = min(max_risk_pct, 1.0)
     values = (entry, capital_inr, daily_budget_inr, used_budget_inr, max_risk_pct, fx_to_inr, lot_size)
     if not all(math.isfinite(value) for value in values):
         return None
@@ -424,8 +426,7 @@ class OpportunityHub:
 
 def trading_day_ist(now: datetime | None = None) -> str:
     current = now or datetime.now(timezone.utc)
-    india_timezone = timezone(timedelta(hours=5, minutes=30))
-    return current.astimezone(india_timezone).date().isoformat()
+    return current.astimezone(INDIA_TIMEZONE).date().isoformat()
 
 
 def opportunity_rr(plan: dict[str, float]) -> float:

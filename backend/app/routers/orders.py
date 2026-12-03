@@ -31,6 +31,26 @@ _idem: dict[str, dict] = {}
 APPROVED_KYC_STATUSES = {"APPROVED", "VERIFIED_COMPLIANT"}
 
 
+def _cached_paper_entry_price(request: Request, payload: OrderRequest) -> float | None:
+    manager = getattr(request.app.state, "price_feed_manager", None)
+    if manager is None:
+        manager = get_price_feed_manager()
+    bus = manager.get_bus()
+    for symbol in (payload.symbol.upper(), (payload.broker_token or "").upper()):
+        if not symbol:
+            continue
+        tick = bus.get_latest(symbol)
+        if tick is None:
+            continue
+        try:
+            price = float(tick.price)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(price) and price > 0:
+            return price
+    return None
+
+
 async def _release_order_reservation(
     request: Request,
     subject: str,
@@ -370,18 +390,26 @@ async def _place_order_unlocked(
                 raise HTTPException(status_code=403, detail={"code": "GLOBAL_KILL_SWITCH_ACTIVE"})
         if payload.stop_loss is None:
             raise HTTPException(status_code=400, detail="Stop-loss is mandatory")
-        if payload.entry_price is None or payload.take_profit is None:
+        entry_price = payload.entry_price
+        if (
+            entry_price is None
+            and payload.mode == "PAPER"
+            and not payload.is_auto_trade
+            and trusted_opportunity is None
+        ):
+            entry_price = _cached_paper_entry_price(request, payload)
+        if entry_price is None or payload.take_profit is None:
             raise HTTPException(status_code=400, detail="Entry, stop-loss, and target are mandatory")
-        risk_distance = abs(float(payload.entry_price) - float(payload.stop_loss))
-        reward_distance = abs(float(payload.take_profit) - float(payload.entry_price))
+        risk_distance = abs(float(entry_price) - float(payload.stop_loss))
+        reward_distance = abs(float(payload.take_profit) - float(entry_price))
         if (
             risk_distance <= 0
             or reward_distance + 1e-12 < 2 * risk_distance
             or (payload.side == "BUY" and not (
-                payload.stop_loss < payload.entry_price < payload.take_profit
+                payload.stop_loss < entry_price < payload.take_profit
             ))
             or (payload.side == "SELL" and not (
-                payload.take_profit < payload.entry_price < payload.stop_loss
+                payload.take_profit < entry_price < payload.stop_loss
             ))
         ):
             raise HTTPException(
@@ -517,37 +545,12 @@ async def _place_order_unlocked(
                     status_code=403,
                     detail={"code": "DAILY_AUTO_TRADE_BUDGET_EXHAUSTED"},
                 )
-        entry_price = float(payload.entry_price or 0)
+        entry_price = float(entry_price or 0)
 
         bid = ask = last_price = volume_24h = avg_volume_24h = high_24h = low_24h = open_price = None
         fx_to_inr = 1.0
         lot_size = 1.0
         segment = payload.exchange
-
-        try:
-            if payload.exchange == "COINDCX":
-                from ..brokers.coindcx import CoinDCXAdapter
-                quote = await CoinDCXAdapter().get_quote(payload.symbol)
-                if quote:
-                    bid = quote.bid
-                    ask = quote.ask
-                    last_price = quote.price
-                    fx_to_inr = float(opportunity.get("fxToInr") or 86)
-                    lot_size = float(opportunity.get("lotSize") or 0.001)
-            else:
-                from ..brokers.shoonya import ShoonyaAdapter
-                from ..integrations.redis import RedisCache
-                shoonya = ShoonyaAdapter(redis=request.app.state.redis)
-                if payload.broker_token:
-                    quote = await shoonya.get_quote(payload.broker_token, payload.exchange)
-                    if quote:
-                        bid = quote.bid
-                        ask = quote.ask
-                        last_price = quote.price
-                        fx_to_inr = float(opportunity.get("fxToInr") or 1)
-                        lot_size = float(opportunity.get("lotSize") or 1)
-        except Exception:
-            pass
 
         allowed, reason, state = guardian.precheck_entry(
             subject=subject,
@@ -627,7 +630,7 @@ async def _place_order_unlocked(
                 "operation": payload.operation,
                 "mode": payload.mode,
                 "quantity": payload.quantity,
-                "entry_price": payload.entry_price,
+                "entry_price": entry_price if payload.operation == "ENTRY" else payload.entry_price,
                 "stop_loss": payload.stop_loss,
                 "take_profit": payload.take_profit,
                 "state": result["state"],
@@ -635,7 +638,6 @@ async def _place_order_unlocked(
                 "payload": {"request_digest": request_digest, "response": result},
             }
             if payload.mode == "PAPER" and payload.operation == "ENTRY":
-                entry_price = float(payload.entry_price or 0)
                 position_status = await database.upsert_paper_entry(
                     order_values=order_values,
                     position_values={

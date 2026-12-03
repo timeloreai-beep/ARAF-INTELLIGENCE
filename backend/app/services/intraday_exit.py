@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Executor
 import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
@@ -12,6 +13,7 @@ from ..integrations.redis import RedisCache
 from ..quant.engines import evaluate_engine_suite, ENGINE_METADATA
 from ..services.scheduler import INDIA_TIMEZONE, is_india_market_open, is_india_market_holiday
 from ..config import get_settings
+from .runtime import run_cpu
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +28,12 @@ class IntradayExitEngine:
         database: DatabaseHub,
         redis: RedisCache,
         shoonya: ShoonyaAdapter,
+        cpu_executor: Executor | None = None,
     ) -> None:
         self.database = database
         self.redis = redis
         self.shoonya = shoonya
+        self.cpu_executor = cpu_executor
         self._last_run_date: date | None = None
 
     def _is_index_symbol(self, symbol: str) -> bool:
@@ -113,7 +117,11 @@ class IntradayExitEngine:
                 "event_time_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
             }
             
-            result = evaluate_engine_suite(payload)
+            result = await run_cpu(
+                self.cpu_executor,
+                evaluate_engine_suite,
+                payload,
+            )
             fusion_score = result.get("fusionScore", 0)
             return min(100, max(0, fusion_score))
         except Exception as exc:
@@ -370,7 +378,12 @@ async def _intraday_exit_worker(app: Any) -> None:
     redis = app.state.redis
     shoonya = ShoonyaAdapter(redis=redis)
     
-    engine = IntradayExitEngine(database, redis, shoonya)
+    engine = IntradayExitEngine(
+        database,
+        redis,
+        shoonya,
+        cpu_executor=getattr(app.state, "cpu_executor", None),
+    )
     
     logger.info("Intraday Auto-Exit worker started - will run at 15:20 IST on market days")
     

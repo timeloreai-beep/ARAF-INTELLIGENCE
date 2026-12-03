@@ -92,6 +92,25 @@ def test_manual_alert_requires_90_and_auto_trade_requires_95():
     asyncio.run(run())
 
 
+def test_india_scanner_selects_liquid_candidates_from_nse_and_bse():
+    from backend.app.routers.automation import _select_india_stock_candidates
+
+    ranked = [
+        {"symbol": f"NSE{index}", "exchange": "NSE", "volume": 1_000_000 - index}
+        for index in range(10)
+    ] + [
+        {"symbol": f"BSE{index}", "exchange": "BSE", "volume": 100_000 - index}
+        for index in range(10)
+    ]
+
+    selected = _select_india_stock_candidates(ranked, 10)
+
+    assert len(selected) == 10
+    assert sum(item["exchange"] == "NSE" for item in selected) == 5
+    assert sum(item["exchange"] == "BSE" for item in selected) == 5
+    assert "BSE0" in {item["symbol"] for item in selected}
+
+
 def test_alert_has_bengali_reason_and_expires_at_15_seconds():
     async def run():
         hub = OpportunityHub()
@@ -204,6 +223,52 @@ def test_daily_budget_risk_limit_and_atr_levels_for_india_and_crypto():
     ) is None
 
 
+def test_trade_plan_caps_risk_at_one_percent_even_for_legacy_two_percent_config():
+    plan = calculate_trade_plan(
+        side="BUY",
+        entry=100,
+        atr_value=1,
+        capital_inr=100_000,
+        daily_budget_inr=1_000_000,
+        max_risk_pct=2,
+    )
+
+    assert plan is not None
+    assert plan["risk_inr"] <= 1_000
+
+
+def test_daily_auto_budget_and_allowed_markets_save_in_paper_mode():
+    from backend.app.routers.automation import router
+
+    class MemoryDatabase:
+        enabled = False
+
+    class DisabledRedis:
+        enabled = False
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[current_subject] = lambda: "paper-budget-user"
+    app.state.database = MemoryDatabase()
+    app.state.redis = DisabledRedis()
+    app.state.opportunity_hub = OpportunityHub()
+
+    with TestClient(app) as client:
+        saved = client.put(
+            "/automation/settings",
+            json={"daily_budget_inr": 25000, "allowed_markets": "INDIA"},
+        )
+        reloaded = client.get("/automation/settings")
+
+    assert saved.status_code == 200
+    assert saved.json()["automation"]["dailyBudgetInr"] == 25000
+    assert saved.json()["automation"]["allowedMarkets"] == "INDIA"
+    assert saved.json()["persistence"] == "memory"
+    assert reloaded.status_code == 200
+    assert reloaded.json()["automation"]["dailyBudgetInr"] == 25000
+    assert reloaded.json()["automation"]["allowedMarkets"] == "INDIA"
+
+
 def test_daily_trade_limit_is_user_configurable_above_three():
     from pydantic import ValidationError
 
@@ -214,9 +279,13 @@ def test_daily_trade_limit_is_user_configurable_above_three():
     state = RiskGuardian().get_state("default-cap-user")
     assert state.max_trades_per_day == DEFAULT_MAX_DAILY_TRADES
     assert Settings(_env_file=None).max_daily_trades == APEX_MAX_DAILY_SETUPS
+    assert Settings(_env_file=None).max_per_trade_risk_pct == 1
+    assert RiskGuardian(max_per_trade_risk_pct=2).max_per_trade_risk_pct == 1
     assert RiskConfig(capital_inr=100_000, max_trades_per_day=4).max_trades_per_day == 4
     with pytest.raises(ValidationError):
         RiskConfig(capital_inr=100_000, max_trades_per_day=APEX_MAX_DAILY_SETUPS + 1)
+    with pytest.raises(ValidationError):
+        RiskConfig(capital_inr=100_000, max_per_trade_risk_pct=1.01)
 
 
 def test_risk_guardian_honors_user_daily_trade_limit():

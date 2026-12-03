@@ -169,7 +169,7 @@ class RiskConfig(Base):
     user_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     capital_inr: Mapped[float] = mapped_column(Numeric(38, 12), default=100000)
     max_daily_loss_amount: Mapped[float] = mapped_column(Numeric(38, 12), default=2500)
-    max_per_trade_risk_pct: Mapped[float] = mapped_column(Float, default=2.0)
+    max_per_trade_risk_pct: Mapped[float] = mapped_column(Float, default=1.0)
     max_trades_per_day: Mapped[int] = mapped_column(Integer, default=3)
     is_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     lock_reason: Mapped[str] = mapped_column(String(255), nullable=True)

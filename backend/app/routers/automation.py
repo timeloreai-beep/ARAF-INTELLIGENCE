@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import math
 import re
@@ -9,7 +10,6 @@ import uuid
 from typing import Literal
 from datetime import datetime, timezone
 
-import aiohttp
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -44,6 +44,7 @@ from ..services.paper_lifecycle import (
 from ..services.options import INDEX_SPOT_INSTRUMENTS, select_liquid_shoonya_option
 from ..services.scheduler import is_india_market_open, get_india_market_status
 from ..services.scanner import UniverseScanner
+from ..services.runtime import run_cpu
 from ..services.risk_persistence import load_risk_state, persist_risk_state
 from .orders import _place_order, place_order
 
@@ -74,6 +75,34 @@ class AutoTradeExecutionLogEntry(BaseModel):
     score: int
     status: str
     is_auto_trade: bool = False
+
+
+def _select_india_stock_candidates(
+    ranked: list[dict],
+    limit: int,
+) -> list[dict]:
+    stocks = [item for item in ranked if item.get("asset_class") != "index"]
+    per_exchange_limit = max(1, limit // 2)
+    selected = [
+        item
+        for exchange in ("NSE", "BSE")
+        for item in [stock for stock in stocks if stock.get("exchange") == exchange][
+            :per_exchange_limit
+        ]
+    ]
+    selected_keys = {
+        (item.get("exchange"), item.get("symbol"))
+        for item in selected
+    }
+    for item in stocks:
+        key = (item.get("exchange"), item.get("symbol"))
+        if key in selected_keys:
+            continue
+        selected.append(item)
+        selected_keys.add(key)
+        if len(selected) >= limit:
+            break
+    return selected[:limit]
 
 
 AUTOMATION_SETTINGS_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -197,14 +226,32 @@ def _crypto_base_signal(features: dict) -> tuple[str, float]:
     return "NEUTRAL", 0
 
 
-async def _usd_inr_rate() -> float:
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            "https://api.exchangerate-api.com/v4/latest/USD",
-            timeout=aiohttp.ClientTimeout(total=8),
-        ) as response:
-            response.raise_for_status()
-            data = await response.json()
+async def _usd_inr_rate(
+    client: httpx.AsyncClient | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+) -> float:
+    @asynccontextmanager
+    async def active_client():
+        if client is not None:
+            yield client
+        else:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as temporary:
+                yield temporary
+
+    async with active_client() as active:
+        if semaphore is None:
+            response = await active.get(
+                "https://api.exchangerate-api.com/v4/latest/USD",
+                timeout=8,
+            )
+        else:
+            async with semaphore:
+                response = await active.get(
+                    "https://api.exchangerate-api.com/v4/latest/USD",
+                    timeout=8,
+                )
+        response.raise_for_status()
+        data = response.json()
     rate = float((data.get("rates") or {}).get("INR") or 0)
     date_text = data.get("date")
     if not date_text or not math.isfinite(rate) or rate <= 0:
@@ -727,8 +774,11 @@ async def scan_for_opportunities(
             }
 
     try:
-        usd_inr = await _usd_inr_rate() if payload.market == "CRYPTO" else 1.0
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+        usd_inr = await _usd_inr_rate(
+            getattr(request.app.state, "http_client", None),
+            getattr(request.app.state, "external_request_semaphore", None),
+        ) if payload.market == "CRYPTO" else 1.0
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError) as exc:
         return {
             "success": True,
             "evaluated": 0,
@@ -766,11 +816,6 @@ async def scan_for_opportunities(
             }
             for symbol, (_, spot_exchange) in INDEX_SPOT_INSTRUMENTS.items()
         ]
-        candidates = index_candidates + sorted(
-            (item for item in universe if item.get("eligible")),
-            key=lambda item: float(item.get("volume") or 0),
-            reverse=True,
-        )[:payload.limit]
         universe.extend(index_candidates)
         category = "indian"
         exchange = None
@@ -824,14 +869,30 @@ async def scan_for_opportunities(
         reverse=True,
     )
     if payload.market == "INDIA":
-        candidates = index_candidates + ranked[:payload.limit]
+        candidates = index_candidates + _select_india_stock_candidates(
+            ranked,
+            payload.limit,
+        )
     else:
         candidates = ranked[:payload.limit]
 
+    engine_universe = [
+        {
+            "category": category,
+            "order_key": row["symbol"],
+            "change_pct": float(row.get("change_pct") or 0),
+            "volume": float(row.get("volume") or 0),
+            "turnover": float(row.get("turnover") or row.get("volume") or 0),
+            "sector": row.get("sector"),
+        }
+        for row in universe
+        if row.get("symbol")
+    ]
     semaphore = asyncio.Semaphore(5)
     blocked: dict[str, int] = {}
     reports = []
-    published = []
+    alert_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=max(1, len(candidates)))
+    cpu_executor = getattr(request.app.state, "cpu_executor", None)
 
     async def evaluate(item: dict) -> None:
         async with semaphore:
@@ -868,12 +929,18 @@ async def scan_for_opportunities(
                 if any(len(candle_sets[interval]) < 30 for interval in required_timeframes):
                     blocked["INSUFFICIENT_CLOSED_CANDLES"] = blocked.get("INSUFFICIENT_CLOSED_CANDLES", 0) + 1
                     return
+                timeframe_features = await asyncio.gather(
+                    *(
+                        run_cpu(cpu_executor, analyze_quant_features, candle_sets[interval])
+                        for interval in ("1m", "5m", "1h")
+                    )
+                )
                 timeframe_sides = {
-                    interval: _crypto_base_signal(analyze_quant_features(candle_sets[interval]))[0]
-                    for interval in ("1m", "5m", "1h")
+                    interval: _crypto_base_signal(features)[0]
+                    for interval, features in zip(("1m", "5m", "1h"), timeframe_features)
                 }
                 candles = candle_sets[payload.timeframe]
-                features = analyze_quant_features(candles)
+                features = await run_cpu(cpu_executor, analyze_quant_features, candles)
                 side, base_score = _crypto_base_signal(features)
                 quote = (
                     await shoonya.get_quote(token, exchange)
@@ -894,7 +961,7 @@ async def scan_for_opportunities(
                 )
                 entry = quote_price if fresh else last["close"]
                 atr_value = features["indicators"].get("atr_14")
-                trap = detect_retail_trap(candles)
+                trap = await run_cpu(cpu_executor, detect_retail_trap, candles)
                 candidate_side = trap["direction"] if trap else side
                 if candidate_side == "BUY" and atr_value:
                     stop, target = entry - 1.5 * atr_value, entry + 3 * atr_value
@@ -903,7 +970,12 @@ async def scan_for_opportunities(
                 else:
                     stop, target = 0, 0
                 bars = [{key: value for key, value in candle.items() if key != "close_time"} for candle in candles]
-                volume_profile = volume_profile_confirmation(candles, candidate_side)
+                volume_profile = await run_cpu(
+                    cpu_executor,
+                    volume_profile_confirmation,
+                    candles,
+                    candidate_side,
+                )
                 smc = features.get("smc") or {}
                 smc_confirmation = bool(trap) or any(
                     event.get("side") in {
@@ -922,19 +994,7 @@ async def scan_for_opportunities(
                         "count": len(news_snapshot.get("priority_events", [])),
                     }
                 )
-                engine_universe = [
-                    {
-                        "category": category,
-                        "order_key": row["symbol"],
-                        "change_pct": float(row.get("change_pct") or 0),
-                        "volume": float(row.get("volume") or 0),
-                        "turnover": float(row.get("turnover") or row.get("volume") or 0),
-                        "sector": row.get("sector"),
-                    }
-                    for row in universe
-                    if row.get("symbol")
-                ]
-                report = evaluate_engine_suite({
+                report_payload = {
                     "symbol": item["symbol"],
                     "order_key": trade_symbol,
                     "category": category,
@@ -976,11 +1036,18 @@ async def scan_for_opportunities(
                     },
                     "session": {"is_open": True, "state": "CRYPTO_24_7"} if payload.market == "CRYPTO" else market_status,
                     "scorecard": {"total_recorded": 0, "reject_rate_pct": 0},
-                })
+                }
+                report = await run_cpu(
+                    cpu_executor,
+                    evaluate_engine_suite,
+                    report_payload,
+                )
                 if payload.market == "CRYPTO":
-                    master_result = compute_aahil_confluence(bars)
-                    auto_result = auto_crypto_evaluate(bars)
-                    manual_result = manual_father_evaluate(bars)
+                    master_result, auto_result, manual_result = await asyncio.gather(
+                        run_cpu(cpu_executor, compute_aahil_confluence, bars),
+                        run_cpu(cpu_executor, auto_crypto_evaluate, bars),
+                        run_cpu(cpu_executor, manual_father_evaluate, bars),
+                    )
                     master_score = master_result["confluence_pct"]
                     auto_eligible = (
                         auto_result["auto_trade_eligible"]
@@ -1008,14 +1075,18 @@ async def scan_for_opportunities(
                         },
                     }
                 else:
-                    master_result = compute_araf_confluence(bars)
-                    auto_result = auto_indian_evaluate(
-                        bars,
-                        category="indian",
-                        base_side=candidate_side,
-                        ltp=float(bars[-1].get("close") or 0),
+                    master_result, auto_result, manual_result = await asyncio.gather(
+                        run_cpu(cpu_executor, compute_araf_confluence, bars),
+                        run_cpu(
+                            cpu_executor,
+                            auto_indian_evaluate,
+                            bars,
+                            category="indian",
+                            base_side=candidate_side,
+                            ltp=float(bars[-1].get("close") or 0),
+                        ),
+                        run_cpu(cpu_executor, manual_mother_evaluate, bars),
                     )
-                    manual_result = manual_mother_evaluate(bars)
                     master_score = master_result["confluence_pct"]
                     auto_eligible = (
                         auto_result["auto_trade_eligible"]
@@ -1173,7 +1244,11 @@ async def scan_for_opportunities(
                         )
                         if len(option_candles) < 30:
                             raise RuntimeError("Shoonya option candles are insufficient")
-                        option_features = analyze_quant_features(option_candles)
+                        option_features = await run_cpu(
+                            cpu_executor,
+                            analyze_quant_features,
+                            option_candles,
+                        )
                         execution_atr = option_features["indicators"].get("atr_14")
                         if not execution_atr or not math.isfinite(float(execution_atr)):
                             raise RuntimeError("Shoonya option ATR is unavailable")
@@ -1302,18 +1377,22 @@ async def scan_for_opportunities(
                                 auto_trade_state=auto_state,
                             )
                             if manual_alert:
-                                published.append(manual_alert)
+                                await alert_queue.put(manual_alert)
                     else:
-                        published.append(opportunity)
+                        await alert_queue.put(opportunity)
                 elif not report["allRequiredPass"]:
                     blocked["REQUIRED_ENGINE_GATE"] = blocked.get("REQUIRED_ENGINE_GATE", 0) + 1
                 elif not apex["allowed"]:
                     blocked["APEX_CONFLUENCE_GATE"] = blocked.get("APEX_CONFLUENCE_GATE", 0) + 1
-            except (ValueError, RuntimeError, OSError, aiohttp.ClientError, httpx.HTTPError, TypeError) as exc:
+            except (ValueError, RuntimeError, OSError, httpx.HTTPError, TypeError) as exc:
                 logger.warning("Server-side opportunity scan failed for %s: %s", item.get("symbol"), type(exc).__name__)
                 blocked["TRUSTED_DATA_UNAVAILABLE"] = blocked.get("TRUSTED_DATA_UNAVAILABLE", 0) + 1
 
     await asyncio.gather(*(evaluate(item) for item in candidates))
+    published = []
+    while not alert_queue.empty():
+        published.append(alert_queue.get_nowait())
+        alert_queue.task_done()
     return {
         "success": True,
         "scanned_count": scanned_count,

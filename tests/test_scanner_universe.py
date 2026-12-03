@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from backend.app.services import scanner as scanner_module
@@ -26,7 +27,7 @@ def test_crypto_scanner_sorts_all_markets_and_marks_deep_scan_eligibility(monkey
         def raise_for_status(self):
             return None
 
-        async def json(self):
+        def json(self):
             return list(reversed(rows))
 
     class ClientSession:
@@ -36,11 +37,11 @@ def test_crypto_scanner_sorts_all_markets_and_marks_deep_scan_eligibility(monkey
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, url, **_kwargs):
+        async def get(self, url, **_kwargs):
             requested_urls.append(url)
             return Response()
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_crypto_binance(limit=2))
 
     assert requested_urls == [
@@ -76,7 +77,7 @@ def test_crypto_scanner_has_no_default_500_or_1000_market_cap(monkeypatch):
         def raise_for_status(self):
             return None
 
-        async def json(self):
+        def json(self):
             return rows
 
     class ClientSession:
@@ -86,10 +87,10 @@ def test_crypto_scanner_has_no_default_500_or_1000_market_cap(monkeypatch):
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, *_args, **_kwargs):
+        async def get(self, *_args, **_kwargs):
             return Response()
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_crypto())
 
     assert len(result) == 1200
@@ -105,14 +106,17 @@ def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch)
         def __init__(self, start):
             self.start = start
 
+        def raise_for_status(self):
+            return None
+
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *_args):
             return None
 
-        async def json(self):
-            count = 500 if self.start == 0 else 123
+        def json(self):
+            count = min(50, 623 - self.start)
             return {
                 "totalCount": 623,
                 "data": [
@@ -131,15 +135,17 @@ def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch)
         async def __aexit__(self, *_args):
             return None
 
-        def post(self, _url, *, json, **_kwargs):
+        async def post(self, _url, *, json, **_kwargs):
             calls.append(json["range"])
             return Response(json["range"][0])
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_india_tradingview())
 
     assert len(result) == 623
-    assert calls == [[0, 499], [500, 999]]
+    assert calls[0] == [0, 49]
+    assert calls[-1] == [600, 622]
+    assert all(end - start + 1 <= 50 for start, end in calls)
 
 
 def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty(monkeypatch):
@@ -150,10 +156,10 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
         async def __aexit__(self, *_args):
             return None
 
-        def post(self, *_args, **_kwargs):
-            raise scanner_module.aiohttp.ClientError("TradingView unavailable")
+        async def post(self, *_args, **_kwargs):
+            raise httpx.HTTPError("TradingView unavailable")
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", UnavailableSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: UnavailableSession())
     india = asyncio.run(UniverseScanner().scan_india_tradingview())
 
     async def empty_provider(_limit):
@@ -165,8 +171,9 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
     monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", empty_provider)
     crypto = asyncio.run(scanner.scan_crypto())
 
-    assert len(india) > 100
-    assert sum(item["exchange"] == "NSE" for item in india) >= 100
+    assert len(india) >= 200
+    assert sum(item["exchange"] == "NSE" for item in india) >= 200
+    assert sum(item["exchange"] == "BSE" for item in india) > 0
     assert any(item["symbol"] == "MRF" for item in india)
     assert len({(item["exchange"], item["symbol"]) for item in india}) == len(india)
     assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in india)
@@ -191,9 +198,9 @@ def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monk
 
         def raise_for_status(self):
             if "data-api.binance.vision" in self.url:
-                raise scanner_module.aiohttp.ClientError("Binance unavailable")
+                raise httpx.HTTPError("Binance unavailable")
 
-        async def json(self):
+        def json(self):
             return [
                 {
                     "symbol": "btc",
@@ -212,11 +219,11 @@ def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monk
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, url, **_kwargs):
+        async def get(self, url, **_kwargs):
             calls.append(url)
             return Response(url)
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_crypto(limit=10))
 
     assert [item["symbol"] for item in result] == ["BTCUSDT"]
@@ -239,9 +246,9 @@ def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monk
 
         def raise_for_status(self):
             if "coinpaprika.com" not in self.url:
-                raise scanner_module.aiohttp.ClientError("Provider unavailable")
+                raise httpx.HTTPError("Provider unavailable")
 
-        async def json(self):
+        def json(self):
             return [
                 {
                     "symbol": "BTC",
@@ -262,11 +269,11 @@ def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monk
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, url, **_kwargs):
+        async def get(self, url, **_kwargs):
             calls.append(url)
             return Response(url)
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_crypto(limit=10))
 
     assert [item["symbol"] for item in result] == ["BTCUSDT"]
@@ -302,7 +309,7 @@ def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypa
         def raise_for_status(self):
             return None
 
-        async def json(self):
+        def json(self):
             return rows
 
     class ClientSession:
@@ -312,11 +319,11 @@ def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypa
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, url, **kwargs):
+        async def get(self, url, **kwargs):
             calls.append((url, kwargs["params"]))
             return Response()
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
 
     candles = asyncio.run(
         UniverseScanner().get_crypto_closed_candles(
@@ -353,7 +360,7 @@ def test_crypto_closed_candles_reject_malformed_provider_rows(monkeypatch):
         def raise_for_status(self):
             return None
 
-        async def json(self):
+        def json(self):
             return [{"time": 1_700_000_000_000, "open": 100}]
 
     class ClientSession:
@@ -363,10 +370,10 @@ def test_crypto_closed_candles_reject_malformed_provider_rows(monkeypatch):
         async def __aexit__(self, *_args):
             return None
 
-        def get(self, *_args, **_kwargs):
+        async def get(self, *_args, **_kwargs):
             return Response()
 
-    monkeypatch.setattr(scanner_module.aiohttp, "ClientSession", ClientSession)
+    monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
 
     with pytest.raises(ValueError, match="invalid candle row"):
         asyncio.run(

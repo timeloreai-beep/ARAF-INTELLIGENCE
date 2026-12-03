@@ -23,7 +23,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..config import Settings, get_settings
-from .gemini import generate_content_async, generate_content_sync
+from .gemini import configured_gemini_api_keys, generate_content_async
 
 logger = logging.getLogger(__name__)
 
@@ -404,6 +404,8 @@ class NewsEngine:
         mongo: Any = None,
         firebase: Any = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        request_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.redis = redis
@@ -411,6 +413,8 @@ class NewsEngine:
         self.mongo = mongo
         self.firebase = firebase
         self.transport = transport
+        self.http_client = http_client
+        self.request_semaphore = request_semaphore
         self._lock = asyncio.Lock()
         self._known_ids: set[str] = set()
         self._known_order: deque[str] = deque()
@@ -511,8 +515,8 @@ class NewsEngine:
 
     async def _gemini_translate_async(self, text: str, target_lang: str) -> str:
         """Translate text using Gemini Flash API (async). English → target language."""
-        api_key = str(self.settings.gemini_api_key or "").strip()
-        if not api_key or target_lang in ("en", "en-US"):
+        api_keys = configured_gemini_api_keys(self.settings)
+        if not api_keys or target_lang in ("en", "en-US"):
             return text
         lang_names = {
             "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
@@ -538,9 +542,12 @@ class NewsEngine:
             )
         try:
             return await generate_content_async(
-                api_key,
+                api_keys[0],
                 prompt,
+                api_keys=api_keys,
                 validate=validate,
+                client=getattr(self, "http_client", None),
+                semaphore=getattr(self, "request_semaphore", None),
             )
         except RuntimeError as exc:
             logger.error("Gemini translation failed for %s: %s", target_lang, exc)
@@ -551,8 +558,8 @@ class NewsEngine:
         items: list[dict[str, str]],
         target_lang: str,
     ) -> list[dict[str, str]]:
-        api_key = str(self.settings.gemini_api_key or "").strip()
-        if not api_key or target_lang in ("en", "en-US"):
+        api_keys = configured_gemini_api_keys(self.settings)
+        if not api_keys or target_lang in ("en", "en-US"):
             return [dict(item) for item in items]
         lang_names = {
             "bn": "Bengali (পাকা ও শুদ্ধ বাংলা)",
@@ -612,9 +619,12 @@ class NewsEngine:
         )
         try:
             response = await generate_content_async(
-                api_key,
+                api_keys[0],
                 prompt,
+                api_keys=api_keys,
                 validate=lambda text: parse_translations(text) is not None,
+                client=getattr(self, "http_client", None),
+                semaphore=getattr(self, "request_semaphore", None),
             )
         except RuntimeError as exc:
             logger.error("Gemini batch translation failed for %s: %s", target_lang, exc)
@@ -649,18 +659,33 @@ class NewsEngine:
                 self._source_due[name] = now + interval
                 self._source_last_poll[name] = datetime.now(timezone.utc).isoformat()
 
-            timeout = httpx.Timeout(self.settings.news_provider_timeout_seconds)
-            limits = httpx.Limits(max_connections=12, max_keepalive_connections=8)
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                limits=limits,
-                headers={"User-Agent": "ARAF-Intelligence-News/1.0"},
-                transport=self.transport,
-            ) as client:
+            async def fetch_limited(
+                client: httpx.AsyncClient,
+                fetch: FetchProvider,
+            ) -> list[dict[str, Any]]:
+                if self.request_semaphore is None:
+                    return await fetch(client)
+                async with self.request_semaphore:
+                    return await fetch(client)
+
+            if self.http_client is not None:
                 responses = await asyncio.gather(
-                    *(fetch(client) for _, _, fetch in due),
+                    *(fetch_limited(self.http_client, fetch) for _, _, fetch in due),
                     return_exceptions=True,
                 )
+            else:
+                timeout = httpx.Timeout(self.settings.news_provider_timeout_seconds)
+                limits = httpx.Limits(max_connections=10, max_keepalive_connections=10)
+                async with httpx.AsyncClient(
+                    timeout=timeout,
+                    limits=limits,
+                    headers={"User-Agent": "ARAF-Intelligence-News/1.0"},
+                    transport=self.transport,
+                ) as client:
+                    responses = await asyncio.gather(
+                        *(fetch_limited(client, fetch) for _, _, fetch in due),
+                        return_exceptions=True,
+                    )
 
             discovered: list[dict[str, Any]] = []
             for (name, _, _), response in zip(due, responses):
@@ -911,8 +936,16 @@ class NewsEngine:
         summary = ". ".join(summary_parts)
         return summary if summary else clean_title
 
-    def _llm_generate_impact(self, title: str, description: str, category: str, reasons: list) -> str | None:
-        """Generate market impact summary using Gemini LLM."""
+    async def _llm_generate_impact(
+        self,
+        title: str,
+        description: str,
+        category: str,
+        reasons: list,
+    ) -> str | None:
+        api_keys = configured_gemini_api_keys(self.settings)
+        if not api_keys:
+            return None
         prompt = f"""Analyze this financial news for Indian market impact. Provide a concise 3-line response:
 
 NEWS: {title}. {description}
@@ -936,10 +969,13 @@ No extra text, no formatting, no markdown."""
             return {"SUMMARY", "IMPACT", "REASON"}.issubset(labels)
 
         try:
-            llm_response = generate_content_sync(
-                self.settings.gemini_api_key,
+            llm_response = await generate_content_async(
+                api_keys[0],
                 prompt,
+                api_keys=api_keys,
                 validate=has_required_fields,
+                client=getattr(self, "http_client", None),
+                semaphore=getattr(self, "request_semaphore", None),
             )
             fields = {}
             for line in llm_response.splitlines():
@@ -958,7 +994,7 @@ No extra text, no formatting, no markdown."""
 
     async def _translate_fresh_items(self, items: list[dict[str, Any]]) -> None:
         """Translate fresh items' titles, descriptions, and summaries to supported languages."""
-        if not self.settings.gemini_api_key:
+        if not configured_gemini_api_keys(self.settings):
             return
         target_langs = ["bn", "hi", "gu", "mr", "ta"]
         for item in items:

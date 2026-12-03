@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.app.config import Settings
+from backend.app.dependencies import current_subject
 from backend.app.routers import auth, automation, ipo, news, terminal
 from backend.app.services.automation import OpportunityHub
 from backend.app.services.catalogue import InstrumentCatalogue
@@ -24,6 +25,30 @@ class _DisabledRedis:
 
 class _DisabledDatabase:
     enabled = False
+
+
+def test_crypto_tickers_uses_binance_vision_rest_host(monkeypatch):
+    requested_urls = []
+
+    async def fake_get(_client, url, **_kwargs):
+        requested_urls.append(url)
+        return httpx.Response(
+            200,
+            json=[{"symbol": "BTCUSDT", "quoteVolume": "1000"}],
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(terminal, "_get", fake_get)
+    app = FastAPI()
+    app.include_router(terminal.router)
+    app.dependency_overrides[current_subject] = lambda: "market-test-user"
+
+    response = TestClient(app).get("/api/market/crypto/tickers")
+
+    assert response.status_code == 200
+    assert requested_urls == [
+        "https://data-api.binance.vision/api/v3/ticker/24hr"
+    ]
 
 
 def test_market_news_translation_failure_preserves_items_and_google_error():

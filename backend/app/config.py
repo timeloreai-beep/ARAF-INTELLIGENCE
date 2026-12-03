@@ -62,6 +62,10 @@ class Settings(BaseSettings):
             "GOOGLE_GEMINI_API_KEY",
         ),
     )
+    gemini_api_keys: str = Field(
+        default="",
+        validation_alias=AliasChoices("GEMINI_API_KEYS", "GOOGLE_API_KEYS"),
+    )
     admin_password: str = ""
     admin_upi_id: str = ""
     admin_name: str = ""
@@ -85,7 +89,7 @@ class Settings(BaseSettings):
     coinpaprika_poll_seconds: int = Field(default=300, ge=30, le=86400)
     rss_poll_seconds: int = Field(default=300, ge=30, le=86400)
     max_daily_trades: int = Field(default=APEX_MAX_DAILY_SETUPS, ge=1, le=APEX_MAX_DAILY_SETUPS)
-    max_per_trade_risk_pct: float = Field(default=2.0, ge=0.1, le=2.0)
+    max_per_trade_risk_pct: float = Field(default=1.0, ge=0.1, le=2.0)
     max_daily_loss_amount: float = Field(
         default=100_000_000, ge=1, le=100_000_000, allow_inf_nan=False
     )
@@ -104,4 +108,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    settings.max_per_trade_risk_pct = min(settings.max_per_trade_risk_pct, 1.0)
+    return settings
