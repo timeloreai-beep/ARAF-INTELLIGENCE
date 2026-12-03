@@ -13,6 +13,11 @@ from contextlib import asynccontextmanager
 logger = logging.getLogger(__name__)
 
 _BINANCE_TICKER_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
+_COINDCX_TICKER_URL = "https://api.coindcx.com/exchange/ticker"
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Accept": "application/json",
+}
 _NSE_FALLBACK_SYMBOLS = tuple(
     """
     RELIANCE TCS HDFCBANK ICICIBANK INFY SBIN BHARTIARTL ITC LT AXISBANK
@@ -368,7 +373,7 @@ class UniverseScanner:
 
         providers = (
             ("binance", self._scan_crypto_binance),
-            ("coingecko", self._scan_crypto_coingecko),
+            ("coindcx", self._scan_crypto_coindcx),
             ("coinpaprika", self._scan_crypto_coinpaprika),
         )
         last_error: Exception | None = None
@@ -401,6 +406,7 @@ class UniverseScanner:
         rows = await self._request_json(
             "get",
             _BINANCE_TICKER_24HR_URL,
+            headers=_BROWSER_HEADERS,
             timeout=15,
         )
         if not isinstance(rows, list):
@@ -439,42 +445,27 @@ class UniverseScanner:
         items.sort(key=lambda item: float(item["turnover"]), reverse=True)
         return items if limit is None else items[:limit]
 
-    async def _scan_crypto_coingecko(self, limit: int | None) -> list[dict]:
-        page_size = 250 if limit is None else min(max(limit, 1), 250)
-        rows = []
-        page = 1
-        while True:
-            page_rows = await self._request_json(
-                "get",
-                "https://api.coingecko.com/api/v3/coins/markets",
-                params={
-                    "vs_currency": "usd",
-                    "order": "market_cap_desc",
-                    "per_page": page_size,
-                    "page": page,
-                    "sparkline": "false",
-                    "price_change_percentage": "24h",
-                },
-                timeout=15,
-            )
-            if not isinstance(page_rows, list):
-                raise ValueError("CoinGecko returned an invalid crypto market payload")
-            rows.extend(page_rows)
-            if limit is not None or len(page_rows) < page_size:
-                break
-            page += 1
+    async def _scan_crypto_coindcx(self, limit: int | None) -> list[dict]:
+        rows = await self._request_json(
+            "get",
+            _COINDCX_TICKER_URL,
+            headers=_BROWSER_HEADERS,
+            timeout=15,
+        )
         if not isinstance(rows, list):
-            raise ValueError("CoinGecko returned an invalid crypto market payload")
-
+            raise ValueError("CoinDCX returned an invalid crypto ticker payload")
         items = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            base_symbol = str(row.get("symbol", "")).upper()
-            symbol = f"{base_symbol}USDT"
-            price = self._positive_number(row.get("current_price"))
-            turnover = self._positive_number(row.get("total_volume"))
-            if not base_symbol or price is None or turnover is None:
+            symbol = str(row.get("market") or row.get("symbol") or "").upper()
+            symbol = symbol.replace("B-", "").replace("-", "").replace("_", "")
+            if not symbol.endswith("USDT"):
+                continue
+            price = self._positive_number(row.get("last_price"))
+            volume = self._finite_number(row.get("volume"))
+            turnover = price * volume
+            if price is None or volume <= 0 or not math.isfinite(turnover):
                 continue
             if any(token in symbol for token in ("UPUSDT", "DOWNUSDT", "BEARUSDT", "BULLUSDT")):
                 continue
@@ -482,15 +473,13 @@ class UniverseScanner:
                 "symbol": symbol,
                 "exchange": "COINDCX",
                 "price": price,
-                "high": self._positive_number(row.get("high_24h")) or price,
-                "low": self._positive_number(row.get("low_24h")) or price,
-                "change_pct": self._finite_number(
-                    row.get("price_change_percentage_24h")
-                ),
-                "volume": turnover / price,
+                "high": self._positive_number(row.get("high")) or price,
+                "low": self._positive_number(row.get("low")) or price,
+                "change_pct": self._finite_number(row.get("change_24_hour")),
+                "volume": volume,
                 "turnover": turnover,
                 "eligible": turnover >= 5_000_000,
-                "data_source": "coingecko",
+                "data_source": "coindcx",
             })
         items.sort(key=lambda item: float(item["turnover"]), reverse=True)
         return items if limit is None else items[:limit]
@@ -585,6 +574,7 @@ class UniverseScanner:
                 "startTime": start_time,
                 "endTime": end_time,
             },
+            headers=_BROWSER_HEADERS,
             timeout=12,
         )
 

@@ -213,7 +213,7 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
 
     scanner = UniverseScanner()
     monkeypatch.setattr(scanner, "_scan_crypto_binance", empty_provider)
-    monkeypatch.setattr(scanner, "_scan_crypto_coingecko", empty_provider)
+    monkeypatch.setattr(scanner, "_scan_crypto_coindcx", empty_provider)
     monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", empty_provider)
     crypto = asyncio.run(scanner.scan_crypto())
 
@@ -229,7 +229,7 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
     assert all(item["price"] == 0 for item in crypto)
 
 
-def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monkeypatch):
+def test_crypto_scanner_falls_back_to_coindcx_when_binance_is_blocked(monkeypatch):
     calls = []
 
     class Response:
@@ -244,19 +244,25 @@ def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monk
 
         def raise_for_status(self):
             if "data-api.binance.vision" in self.url:
-                raise httpx.HTTPError("Binance unavailable")
+                raise httpx.HTTPStatusError(
+                    "Binance blocked",
+                    request=httpx.Request("GET", self.url),
+                    response=httpx.Response(418),
+                )
 
         def json(self):
-            return [
-                {
-                    "symbol": "btc",
-                    "current_price": 50000,
-                    "high_24h": 51000,
-                    "low_24h": 49000,
-                    "price_change_percentage_24h": -2,
-                    "total_volume": 100000000,
-                }
-            ]
+            if "coindcx.com" in self.url:
+                return [
+                    {
+                        "market": "B-BTC_USDT",
+                        "last_price": 50000,
+                        "high": 51000,
+                        "low": 49000,
+                        "change_24_hour": -2,
+                        "volume": 2000,
+                    }
+                ]
+            return [{"symbol": "BTC"}]
 
     class ClientSession:
         async def __aenter__(self):
@@ -265,16 +271,23 @@ def test_crypto_scanner_falls_back_to_coingecko_when_binance_is_unavailable(monk
         async def __aexit__(self, *_args):
             return None
 
-        async def get(self, url, **_kwargs):
+        async def get(self, url, **kwargs):
             calls.append(url)
+            if "data-api.binance.vision" in url or "coindcx.com" in url:
+                assert kwargs["headers"]["User-Agent"] == (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+                )
             return Response(url)
 
     monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
     result = asyncio.run(UniverseScanner().scan_crypto(limit=10))
 
     assert [item["symbol"] for item in result] == ["BTCUSDT"]
-    assert result[0]["data_source"] == "coingecko"
-    assert "api.coingecko.com" in calls[1]
+    assert result[0]["data_source"] == "coindcx"
+    assert calls == [
+        "https://data-api.binance.vision/api/v3/ticker/24hr",
+        "https://api.coindcx.com/exchange/ticker",
+    ]
 
 
 def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monkeypatch):
@@ -325,8 +338,24 @@ def test_crypto_scanner_falls_back_to_coinpaprika_when_earlier_sources_fail(monk
     assert [item["symbol"] for item in result] == ["BTCUSDT"]
     assert result[0]["data_source"] == "coinpaprika"
     assert "data-api.binance.vision" in calls[0]
-    assert "api.coingecko.com" in calls[1]
+    assert "api.coindcx.com" in calls[1]
     assert "api.coinpaprika.com" in calls[2]
+
+
+def test_crypto_scanner_handles_provider_type_errors_without_crashing(monkeypatch):
+    scanner = UniverseScanner()
+
+    async def type_error(_limit):
+        raise TypeError("invalid provider payload")
+
+    monkeypatch.setattr(scanner, "_scan_crypto_binance", type_error)
+    monkeypatch.setattr(scanner, "_scan_crypto_coindcx", type_error)
+    monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", type_error)
+
+    result = asyncio.run(scanner.scan_crypto(limit=1))
+
+    assert len(result) == 1
+    assert result[0]["data_source"] == "STATIC_CANDIDATE_QUEUE"
 
 
 def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypatch):
@@ -366,7 +395,7 @@ def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypa
             return None
 
         async def get(self, url, **kwargs):
-            calls.append((url, kwargs["params"]))
+            calls.append((url, kwargs["params"], kwargs["headers"]))
             return Response()
 
     monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: ClientSession())
@@ -387,8 +416,9 @@ def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypa
     assert candles[0]["close"] == 108
     assert candles[0]["volume"] == 15
     assert candles[0]["is_closed"] is True
-    url, params = calls[0]
+    url, params, headers = calls[0]
     assert url == "https://public.coindcx.com/market_data/candles"
+    assert headers["User-Agent"] == "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
     assert params["pair"] == "B-BTC_USDT"
     assert params["interval"] == "1m"
     assert params["startTime"] % 300_000 == 0

@@ -5,11 +5,22 @@ from pathlib import Path
 
 import pytest
 
+from backend.app.quant.crypto_25_logic import compute_aahil_confluence
 from backend.app.services.master_auditors import (
     REVERSAL_EXIT_CONFLUENCE,
     evaluate_market_masters,
     reversal_exit_verdict,
 )
+
+
+@pytest.mark.parametrize("candles", [None, [], [None], [{}]])
+def test_crypto_master_returns_neutral_result_without_valid_candles(candles):
+    result = compute_aahil_confluence(candles)
+
+    assert result["direction"] == "NEUTRAL"
+    assert result["sections_analyzed"] == 0
+    assert result["topics_available"] == 0
+    assert result["entry"] == 0.0
 
 
 def test_crypto_master_audit_uses_coindcx_candles():

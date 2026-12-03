@@ -230,6 +230,7 @@ async def crypto_tickers(
                 client,
                 f"{_BINANCE_SPOT_URL}/api/v3/ticker/24hr",
                 semaphore=semaphore,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
                 timeout=10,
             )
             response.raise_for_status()

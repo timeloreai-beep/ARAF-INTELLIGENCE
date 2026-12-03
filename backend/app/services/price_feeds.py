@@ -15,6 +15,11 @@ from ..config import get_settings
 
 logger = logging.getLogger(__name__)
 
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Accept": "application/json",
+}
+
 
 @dataclass
 class PriceTick:
@@ -192,7 +197,7 @@ class BinanceSpotFeedWorker(FeedWorker):
         return f"{symbol.lower()}@ticker"
 
     async def _run(self) -> None:
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
         while self._running:
             clean_disconnect = False
             try:
@@ -291,7 +296,7 @@ class CoinDCXFeedWorker(FeedWorker):
         self._session: Optional[aiohttp.ClientSession] = None
 
     async def _run(self) -> None:
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
         await self._notify_status(True)
         logger.info("CoinDCX poller started: %d symbols", len(self.symbols))
 
@@ -307,7 +312,11 @@ class CoinDCXFeedWorker(FeedWorker):
     async def _poll_once(self) -> None:
         if not self._session:
             return
-        async with self._session.get(self.BASE_URL, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+        async with self._session.get(
+            self.BASE_URL,
+            headers=_BROWSER_HEADERS,
+            timeout=aiohttp.ClientTimeout(total=5),
+        ) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"CoinDCX API error: {resp.status}")
             data = await resp.json()

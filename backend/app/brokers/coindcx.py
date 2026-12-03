@@ -21,6 +21,11 @@ from .rate_limit import BrokerRateLimitBackoff
 
 logger = logging.getLogger(__name__)
 
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Accept": "application/json",
+}
+
 
 class ConnectionState(Enum):
     CONNECTED = "connected"
@@ -103,7 +108,9 @@ class CoinDCXAdapter(BrokerAdapter):
 
     async def _test_connectivity(self) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
+            async with httpx.AsyncClient(
+                timeout=10, transport=self.transport, headers=_BROWSER_HEADERS
+            ) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(self.PUBLIC_PRICE_URL)
             await self.rate_limit_backoff.handle_response(response)
@@ -119,7 +126,9 @@ class CoinDCXAdapter(BrokerAdapter):
         try:
             payload = {"timestamp": int(time.time() * 1000)}
             raw_body, signature = self._signed_payload(payload)
-            async with httpx.AsyncClient(timeout=10, transport=self.transport) as client:
+            async with httpx.AsyncClient(
+                timeout=10, transport=self.transport, headers=_BROWSER_HEADERS
+            ) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/users/balances",
@@ -280,7 +289,9 @@ class CoinDCXAdapter(BrokerAdapter):
         else:
             market_pair = f"B-{pair[:-4]}_USDT" if pair.endswith("USDT") else f"B-{pair}_USDT"
         try:
-            async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+            async with httpx.AsyncClient(
+                timeout=12, transport=self.transport, headers=_BROWSER_HEADERS
+            ) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.get(self.PUBLIC_PRICE_URL)
             await self.rate_limit_backoff.handle_response(response)
@@ -330,7 +341,9 @@ class CoinDCXAdapter(BrokerAdapter):
         }
         raw_body, signature = self._signed_payload(payload)
         try:
-            async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+            async with httpx.AsyncClient(
+                timeout=12, transport=self.transport, headers=_BROWSER_HEADERS
+            ) as client:
                 await self.rate_limit_backoff.wait_before_request()
                 response = await client.post(
                     f"{self.BASE_URL}/exchange/v1/derivatives/futures/orders/create",
@@ -363,7 +376,9 @@ class CoinDCXAdapter(BrokerAdapter):
             raise RuntimeError("CoinDCX reconnect failed; positions not requested")
         positions: list[dict[str, Any]] = []
         seen_pages: set[str] = set()
-        async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+        async with httpx.AsyncClient(
+            timeout=12, transport=self.transport, headers=_BROWSER_HEADERS
+        ) as client:
             for page in range(1, self.MAX_POSITION_PAGES + 1):
                 payload = {
                     "timestamp": int(time.time() * 1000),
@@ -420,7 +435,9 @@ class CoinDCXAdapter(BrokerAdapter):
         inr_balance = 0.0
         payload = {"timestamp": int(time.time() * 1000)}
         raw_body, signature = self._signed_payload(payload)
-        async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+        async with httpx.AsyncClient(
+            timeout=12, transport=self.transport, headers=_BROWSER_HEADERS
+        ) as client:
             await self.rate_limit_backoff.wait_before_request()
             response = await client.post(
                 f"{self.BASE_URL}/exchange/v1/users/balances",
@@ -451,7 +468,9 @@ class CoinDCXAdapter(BrokerAdapter):
         futures_balance = 0.0
         payload = {"timestamp": int(time.time() * 1000)}
         raw_body, signature = self._signed_payload(payload)
-        async with httpx.AsyncClient(timeout=12, transport=self.transport) as client:
+        async with httpx.AsyncClient(
+            timeout=12, transport=self.transport, headers=_BROWSER_HEADERS
+        ) as client:
             await self.rate_limit_backoff.wait_before_request()
             response = await client.post(
                 f"{self.BASE_URL}/exchange/v1/derivatives/futures/wallets",

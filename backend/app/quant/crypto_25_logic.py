@@ -88,7 +88,11 @@ CRYPTO_TOTAL_TOPICS = crypto_1_to_13 + crypto_14_to_25  # 555 topics
 def _normalize_ohlcv_closes(ohlcv_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     normalized = []
     previous_close = 0.0
+    if not isinstance(ohlcv_data, list):
+        return normalized
     for candle in ohlcv_data:
+        if not isinstance(candle, dict):
+            continue
         normalized_candle = dict(candle)
         try:
             close = float(candle.get("close"))
@@ -249,6 +253,21 @@ def compute_aahil_confluence(ohlcv_data: List[Dict[str, Any]],
     Only counts LIVE available topics in denominator - excludes UNAVAILABLE_NO_FEED.
     """
     ohlcv_data = _normalize_ohlcv_closes(ohlcv_data)
+    if not any(candle["close"] > 0 for candle in ohlcv_data):
+        return {
+            "confluence_pct": 0.0,
+            "direction": "NEUTRAL",
+            "entry": 0.0,
+            "stop_loss": 0.0,
+            "take_profit": 0.0,
+            "trailing_stop_loss": 0.0,
+            "sections_analyzed": 0,
+            "topics_passed": 0,
+            "topics_available": 0,
+            "topics_total": CRYPTO_TOTAL_TOPICS,
+            "section_breakdown": {},
+            "aahil_score": 0.0,
+        }
     all_sections = evaluate_all_crypto_sections(ohlcv_data, funding_data)
 
     # Count passing topics across all sections, excluding UNAVAILABLE_NO_FEED from denominator

@@ -15,6 +15,11 @@ from ..brokers.shoonya import ShoonyaAdapter
 
 logger = logging.getLogger(__name__)
 
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Accept": "application/json",
+}
+
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _FALLBACK_INSTRUMENTS = (
     ("NIFTY", "NSE", "Nifty 50", "NIFTY", "", "index"),
@@ -209,10 +214,10 @@ class InstrumentCatalogue:
     async def _get_json(self, url: str) -> Any:
         async with self._client() as client:
             if self.request_semaphore is None:
-                response = await client.get(url)
+                response = await client.get(url, headers=_BROWSER_HEADERS)
             else:
                 async with self.request_semaphore:
-                    response = await client.get(url)
+                    response = await client.get(url, headers=_BROWSER_HEADERS)
             response.raise_for_status()
             return response.json()
 

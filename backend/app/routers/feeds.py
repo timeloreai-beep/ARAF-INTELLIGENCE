@@ -196,6 +196,7 @@ async def _crypto_candles(client: httpx.AsyncClient, symbol: str, interval: str)
                 "startTime": now_ms - interval_ms * 500,
                 "endTime": now_ms,
             },
+            headers=_BROWSER_HEADERS,
         )
         response.raise_for_status()
         candles = _closed_coindcx_candles(response.json(), interval_ms, now_ms)
