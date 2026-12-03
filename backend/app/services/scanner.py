@@ -156,6 +156,7 @@ class UniverseScanner:
         self.http_client = http_client
         self.request_semaphore = request_semaphore
         self._universe_cache: dict[str, tuple[float, list[dict]]] = {}
+        self.last_india_scan_failed_pages = 0
 
     @asynccontextmanager
     async def _client(self):
@@ -180,13 +181,16 @@ class UniverseScanner:
             raise ValueError("max_items must be positive or None")
         cache_key = f"india:{max_items if max_items is not None else 'full'}"
         cached = self._universe_cache.get(cache_key)
-        if cached and time.monotonic() - cached[0] < 60:
+        cache_ttl = 5 if self.last_india_scan_failed_pages else 60
+        if cached and time.monotonic() - cached[0] < cache_ttl:
             return [dict(item) for item in cached[1]]
         all_items: list[dict] = []
         seen_instruments: set[tuple[str, str]] = set()
         provider_total: int | None = None
+        failed_pages = 0
         try:
-            chunk = 50
+            chunk = 100
+            page_concurrency = max(1, min(self.concurrency, 10))
 
             async def fetch_page(start: int, end: int) -> dict:
                 payload = {
@@ -202,15 +206,32 @@ class UniverseScanner:
                     "sort": {"sortBy": "volume", "sortOrder": "desc"},
                     "range": [start, end - 1],
                 }
-                data = await self._request_json(
-                    "post",
-                    "https://scanner.tradingview.com/india/scan",
-                    json=payload,
-                    timeout=15,
-                )
-                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                    raise ValueError("TradingView returned an invalid scanner response")
-                return data
+                last_error: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        data = await self._request_json(
+                            "post",
+                            "https://scanner.tradingview.com/india/scan",
+                            json=payload,
+                            timeout=8,
+                        )
+                        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                            raise ValueError("TradingView returned an invalid scanner response")
+                        return data
+                    except (
+                        httpx.HTTPError,
+                        asyncio.TimeoutError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        OSError,
+                    ) as exc:
+                        last_error = exc
+                        if attempt < 2:
+                            await asyncio.sleep(0.1 * (attempt + 1))
+                if last_error is None:
+                    raise RuntimeError("TradingView scanner page failed without an error")
+                raise last_error
 
             def add_page(data: dict) -> tuple[int, int]:
                 nonlocal provider_total
@@ -223,40 +244,44 @@ class UniverseScanner:
                 rows = data["data"]
                 page_added = 0
                 for row in rows:
+                    if not isinstance(row, dict):
+                        continue
                     values = row.get("d", [])
-                    if len(values) < 14:
+                    if not isinstance(values, list) or len(values) < 14:
                         continue
                     ticker = str(row.get("s", "")).upper()
                     exchange = str(values[2] or ("BSE" if ticker.startswith("BSE:") else "NSE")).upper()
                     symbol = str(values[0] or ticker.split(":")[-1]).upper()
+                    if not symbol:
+                        continue
                     key = (exchange, symbol)
                     if key in seen_instruments:
                         continue
                     seen_instruments.add(key)
                     page_added += 1
-                    price = float(values[3] or 0)
-                    volume = float(values[5] or 0)
+                    price = self._finite_number(values[3])
+                    volume = self._finite_number(values[5])
                     all_items.append({
                         "symbol": symbol,
                         "exchange": exchange,
                         "name": str(values[1] or symbol),
                         "price": price,
-                        "change_pct": float(values[4] or 0),
+                        "change_pct": self._finite_number(values[4]),
                         "volume": volume,
                         "rvol": values[6],
                         "atr": values[7],
                         "rsi": values[8],
                         "sector": str(values[11] or "Unclassified"),
-                        "high": float(values[12] or price),
-                        "low": float(values[13] or price),
+                        "high": self._finite_number(values[12]) or price,
+                        "low": self._finite_number(values[13]) or price,
                     })
                 return len(rows), page_added
 
             first_end = min(chunk, max_items) if max_items is not None else chunk
             first_page = await fetch_page(0, first_end)
-            first_count, first_added = add_page(first_page)
+            first_count, _ = add_page(first_page)
             start = first_end
-            stop = first_count == 0 or first_added == 0
+            stop = first_count == 0
             if provider_total is None and first_count < first_end:
                 stop = True
 
@@ -268,9 +293,9 @@ class UniverseScanner:
                     remaining = page_limit - start
                     if remaining <= 0:
                         break
-                    page_count = min(5, math.ceil(remaining / chunk))
+                    page_count = min(page_concurrency, math.ceil(remaining / chunk))
                 else:
-                    page_count = 5
+                    page_count = page_concurrency
                 starts = [start + index * chunk for index in range(page_count)]
                 ends = [
                     min(page_start + chunk, page_limit)
@@ -279,24 +304,48 @@ class UniverseScanner:
                     for page_start in starts
                 ]
                 pages = await asyncio.gather(
-                    *(fetch_page(page_start, page_end) for page_start, page_end in zip(starts, ends))
+                    *(
+                        fetch_page(page_start, page_end)
+                        for page_start, page_end in zip(starts, ends)
+                    ),
+                    return_exceptions=True,
                 )
                 for data, page_start, page_end in zip(pages, starts, ends):
-                    page_count_received, page_added = add_page(data)
-                    if page_count_received == 0 or page_added == 0:
+                    if isinstance(data, asyncio.CancelledError):
+                        raise data
+                    if isinstance(data, Exception):
+                        failed_pages += 1
+                        logger.warning(
+                            "TradingView India page %s-%s failed after retries: %s",
+                            page_start,
+                            page_end - 1,
+                            type(data).__name__,
+                        )
+                        continue
+                    page_count_received, _ = add_page(data)
+                    if page_count_received == 0:
                         stop = True
-                        break
                     if provider_total is None and page_count_received < page_end - page_start:
                         stop = True
-                start += page_count * chunk
+                start = starts[-1] + chunk
                 if provider_total is not None and start >= provider_total:
                     break
-        except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError, ValueError, OSError) as exc:
+        except (
+            httpx.HTTPError,
+            asyncio.TimeoutError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            OSError,
+        ) as exc:
+            failed_pages += 1
             logger.warning(
                 "TradingView India scan unavailable; using seeded candidate universe: %s",
                 type(exc).__name__,
             )
-            all_items = _fallback_india_universe(max_items)
+            if not all_items:
+                all_items = _fallback_india_universe(max_items)
+        self.last_india_scan_failed_pages = failed_pages
         if not all_items:
             all_items = _fallback_india_universe(max_items)
         for item in all_items:

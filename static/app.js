@@ -90,10 +90,10 @@ let liveIndiaVix = null;
 let liveVixMeta = { value: null, source: null, updatedAt: 0, quality: "OFFLINE" };
 
 let FX_RATE_STATE = {
-    usdToInr: null,
-    source: null,
+    usdToInr: 83.50,
+    source: "SAFE_FALLBACK",
     updatedAt: 0,
-    quality: "OFFLINE"
+    quality: "FALLBACK"
 };
 
 let currentGreekOptionMode = "CE";
@@ -120,7 +120,11 @@ async function syncLiveUsdInrRate() {
         throw new Error("Invalid INR rate");
     } catch (e) {
         console.warn("[FX Sync]:", e.message);
-        FX_RATE_STATE.quality = (FX_RATE_STATE.usdToInr && (Date.now() - FX_RATE_STATE.updatedAt < 3600000)) ? "STALE" : "OFFLINE";
+        if (!Number.isFinite(FX_RATE_STATE.usdToInr) || FX_RATE_STATE.usdToInr <= 0) {
+            FX_RATE_STATE.usdToInr = 83.50;
+            FX_RATE_STATE.source = "SAFE_FALLBACK";
+        }
+        FX_RATE_STATE.quality = "FALLBACK";
     }
 }
 
@@ -1334,7 +1338,8 @@ async function unlockTerminalSuccess() {
     }
     isTerminalUnlocked = true;
     if (!backendOpportunityPollTimer) {
-        backendOpportunityPollTimer = setInterval(pollBackendOpportunities, 3000);
+        void pollBackendOpportunities();
+        backendOpportunityPollTimer = setInterval(pollBackendOpportunities, 5000);
     }
     if (!backendAutomationScanTimer) {
         void runBackendAutomationScan();
@@ -3609,8 +3614,9 @@ function playOpportunitySonarBeep(side = "BUY") {
         osc.connect(gain); gain.connect(ctx.destination);
         osc.type = side === "BUY" ? "sine" : "triangle";
         osc.frequency.setValueAtTime(side === "BUY" ? 880 : 480, ctx.currentTime);
-        gain.gain.setValueAtTime(0.3, ctx.currentTime);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
         gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.3);
+        osc.onended = () => { void ctx.close(); };
         osc.start(ctx.currentTime); osc.stop(ctx.currentTime + 0.3);
     } catch (e) {}
 }
@@ -3620,6 +3626,7 @@ let oppPopupCountdownSec = 15;
 let oppPopupIntervalId = null;
 let oppPopupPinnedAfterOrder = false;
 let backendOpportunityPollTimer = null;
+let backendOpportunityPollBusy = false;
 let backendAutomationScanTimer = null;
 let backendAutomationScanBusy = false;
 
@@ -3628,7 +3635,8 @@ function enqueueOpportunities(list) {
     if (SESSION_VAULT.currentOppData?.orderKey) existingKeys.add(SESSION_VAULT.currentOppData.orderKey);
     const mapped = list
         .filter(x => x?.id && x?.expiresAt && x?.bengaliReason
-            && x.executionEligible === true && Number(x.fusionScore) >= 90
+            && x.executionEligible === true
+            && Number(x.fusionScore) >= (x.autoTradeEligible === true ? 95 : 90)
             && !existingKeys.has(x.orderKey))
         .map(x => ({
             ...x,
@@ -3640,7 +3648,7 @@ function enqueueOpportunities(list) {
     }));
 
     OPPORTUNITY_QUEUE = [
-        ...OPPORTUNITY_QUEUE.filter(q => !existingKeys.has(q.orderKey) && isOpportunityValid(q)),
+        ...OPPORTUNITY_QUEUE.filter(isOpportunityValid),
         ...mapped
     ];
     const modal = document.getElementById("opportunityPopupModal");
@@ -3774,6 +3782,7 @@ function triggerOpportunityAlert(data) {
     }, 1000);
 
     modal?.classList.remove("hidden");
+    if (!data.isDemoTest) playOpportunitySonarBeep(data.side);
 }
 
 async function testOpportunityAlert() {
@@ -4093,7 +4102,6 @@ async function runFullMarketDiamondScan(isManual = false) {
     if (scanBtn) { scanBtn.disabled = true; scanBtn.innerHTML = `<i class="fa-solid fa-spinner animate-spin text-[10px]"></i> <span>Scanning...</span>`; }
 
     try {
-        const indSession = getExchangeSessionStatus("indian");
         const prevOppMap = new Map(DYNAMIC_SCAN_CACHE.filter(x => x.opp).map(x => [x.symbol, x.opp]));
 
         const [indP1Res, binRes] = await Promise.allSettled([
@@ -4282,7 +4290,12 @@ async function runFullMarketDiamondScan(isManual = false) {
 
         const pickBatch = (pool, cursorKey, hotCount, rotCount) => {
             if (!pool.length) return [];
-            const sortedHot = [...pool].sort((a, b) => ((b.rvol || 0) + Math.abs(b.changePct) * 0.4) - ((a.rvol || 0) + Math.abs(a.changePct) * 0.4)).slice(0, hotCount);
+            const liquidity = item => Number(item.turnover || item.volume || 0);
+            const sortedHot = [...pool].sort((a, b) =>
+                liquidity(b) - liquidity(a)
+                || (Number(b.rvol) || 0) - (Number(a.rvol) || 0)
+                || Math.abs(Number(b.changePct) || 0) - Math.abs(Number(a.changePct) || 0)
+            ).slice(0, hotCount);
             const rot = [];
             const start = DEEP_SCAN_ROTATION_CURSOR[cursorKey] % pool.length;
             for (let i = 0; i < Math.min(rotCount, pool.length); i++) {
@@ -4294,16 +4307,21 @@ async function runFullMarketDiamondScan(isManual = false) {
             return Array.from(merged.values());
         };
 
-        const indBatch = (indSession.isOpen || isManual || DEEP_ANALYZED_SYMBOLS_SET.size < 20) ? pickBatch(indPool, "indian", 6, 10) : [];
-        const cryBatch = pickBatch(cryPool, "crypto", 6, 8);
+        const indBatch = pickBatch(indPool, "indian", isManual ? 50 : 25, isManual ? 0 : 25);
+        const cryBatch = pickBatch(cryPool, "crypto", isManual ? 50 : 25, isManual ? 0 : 25);
         const candidates = [...indBatch, ...cryBatch];
+        let deepFailedCount = 0;
 
-        for (let i = 0; i < candidates.length; i += 5) {
-            const batch = candidates.slice(i, i + 5);
-            await Promise.allSettled(batch.map(async (item) => {
+        for (let i = 0; i < candidates.length; i += 100) {
+            const batch = candidates.slice(i, i + 100);
+            const results = await Promise.allSettled(batch.map(async (item) => {
                 let bars = getClosedBars(item.id, "15m");
                 if (!bars || bars.length < 40) {
                     bars = await fetchQuickCandlesForScanner(item);
+                    if (!Array.isArray(bars) || bars.length < 40) {
+                        item.deepAuditStatus = "DATA_UNAVAILABLE";
+                        return;
+                    }
                     if (bars.length > 0) {
                         const lastClosed = bars[bars.length - 1];
                         item.price = Number(lastClosed.close);
@@ -4347,8 +4365,20 @@ async function runFullMarketDiamondScan(isManual = false) {
                         walkFwd: item.wf
                     });
                 }
+                item.deepAuditStatus = "COMPLETE";
                 DEEP_ANALYZED_SYMBOLS_SET.add(item.symbol);
             }));
+            results.forEach((result, index) => {
+                if (result.status === "rejected") {
+                    deepFailedCount += 1;
+                    console.warn(
+                        `[Deep Audit] ${batch[index].symbol} failed:`,
+                        result.reason
+                    );
+                } else if (batch[index].deepAuditStatus === "DATA_UNAVAILABLE") {
+                    deepFailedCount += 1;
+                }
+            });
         }
 
         DYNAMIC_SCAN_CACHE = universeItems;
@@ -4360,7 +4390,7 @@ async function runFullMarketDiamondScan(isManual = false) {
             eligibleCount: eligibleInd + cryptoEligibleCount,
             deepAnalyzedCount: DEEP_ANALYZED_SYMBOLS_SET.size,
             skippedCount: skippedInd,
-            failedCount: failedInd,
+            failedCount: failedInd + deepFailedCount,
             coverageGap: gapInd,
             nseCount: nseCnt,
             bseCount: bseCnt,
@@ -5404,11 +5434,10 @@ function dispatchManualDeskOrder(side) {
     const maxTradeRiskInr = capInr * effectiveRiskPct / 100;
     let estRiskInr = Math.abs(ltp - finalSl) * qty;
     if (canonical.broker === "COINDCX") {
-        if (!FX_RATE_STATE.usdToInr) {
-            alert("Blocked: Live USD/INR FX rate unavailable for risk calculation.");
-            return;
-        }
-        estRiskInr = estRiskInr * FX_RATE_STATE.usdToInr;
+        const fxRate = Number.isFinite(FX_RATE_STATE.usdToInr) && FX_RATE_STATE.usdToInr > 0
+            ? FX_RATE_STATE.usdToInr
+            : 83.50;
+        estRiskInr = estRiskInr * fxRate;
     }
     if (estRiskInr > maxTradeRiskInr) {
         alert(`Quantity Risk Cap Exceeded!\nEstimated SL Risk: ₹${Math.round(estRiskInr).toLocaleString("en-IN")}\nMax Allowed Per-Trade Risk (${effectiveRiskPct}%): ₹${Math.round(maxTradeRiskInr).toLocaleString("en-IN")}\nPlease reduce Quantity.`);
@@ -7011,10 +7040,15 @@ async function syncAutoTradeState() {
 }
 
 async function pollBackendOpportunities() {
-    if (!hasFastApiSession() || !isTerminalUnlocked) return;
-    const res = await fastApiRequest("/automation/opportunities");
-    if (res.ok && Array.isArray(res.data?.opportunities)) {
-        enqueueOpportunities(res.data.opportunities);
+    if (!hasFastApiSession() || !isTerminalUnlocked || backendOpportunityPollBusy) return;
+    backendOpportunityPollBusy = true;
+    try {
+        const res = await fastApiRequest("/automation/opportunities");
+        if (res.ok && Array.isArray(res.data?.opportunities)) {
+            enqueueOpportunities(res.data.opportunities);
+        }
+    } finally {
+        backendOpportunityPollBusy = false;
     }
 }
 
@@ -7026,8 +7060,8 @@ async function runBackendAutomationScan() {
         const markets = scope === "ALL" ? ["CRYPTO", "INDIA"] : [scope];
         const responses = await Promise.all(markets.map(market => fastApiRequest("/automation/scan", {
             method: "POST",
-            body: { market, timeframe: "15m", limit: 10 },
-            timeoutMs: 30000
+            body: { market, timeframe: "15m", limit: 100 },
+            timeoutMs: 120000
         })));
         const opportunities = [];
         responses.forEach((response, index) => {

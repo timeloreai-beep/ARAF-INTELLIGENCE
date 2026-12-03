@@ -111,6 +111,26 @@ def test_india_scanner_selects_liquid_candidates_from_nse_and_bse():
     assert "BSE0" in {item["symbol"] for item in selected}
 
 
+def test_crypto_fx_feed_failure_uses_safe_fallback_rate(monkeypatch):
+    monkeypatch.setattr(
+        automation_router, "_last_valid_usd_inr_rate", 83.50
+    )
+
+    class OfflineClient:
+        async def get(self, *_args, **_kwargs):
+            raise asyncio.TimeoutError()
+
+    rate = asyncio.run(automation_router._usd_inr_rate(client=OfflineClient()))
+
+    assert rate == 83.50
+
+
+def test_automation_scan_accepts_one_hundred_instrument_batches():
+    from backend.app.routers.automation import AutomationScanPayload
+
+    assert AutomationScanPayload(limit=100).limit == 100
+
+
 def test_alert_has_bengali_reason_and_expires_at_15_seconds():
     async def run():
         hub = OpportunityHub()

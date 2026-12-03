@@ -565,6 +565,7 @@ async def terminal_deep_scan(
     _subject: str = Depends(current_subject),
 ) -> dict:
     scanner = request.app.state.universe_scanner
+    scanner_failed_pages = 0
     try:
         items = (
             await scanner.scan_crypto(None)
@@ -576,6 +577,10 @@ async def terminal_deep_scan(
         asyncio.TimeoutError, OSError,
     ) as exc:
         raise HTTPException(status_code=502, detail="Market scan is unavailable") from exc
+    if market == "INDIA":
+        scanner_failed_pages = int(
+            getattr(scanner, "last_india_scan_failed_pages", 0) or 0
+        )
     scanned_count = len(items)
     gc.collect()
     eligible_count = sum(1 for item in items if item.get("eligible") is True)
@@ -627,6 +632,7 @@ async def terminal_deep_scan(
         "expectedUniverse": scanned_count if market == "CRYPTO" else max(scanned_count, indian_catalogue_count),
         "discovered": scanned_count,
         "baselineScanned": scanned_count,
+        "failedCount": scanner_failed_pages,
         "eligibleCount": eligible_count,
         "coverageGap": max(0, indian_catalogue_count - scanned_count) if market == "INDIA" else 0,
         "nseCount": nse_scanned,

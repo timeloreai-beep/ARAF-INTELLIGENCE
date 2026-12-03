@@ -46,10 +46,12 @@ from ..services.scheduler import is_india_market_open, get_india_market_status
 from ..services.scanner import UniverseScanner
 from ..services.runtime import run_cpu
 from ..services.risk_persistence import load_risk_state, persist_risk_state
+from ..services.risk import DEFAULT_USD_INR_RATE
 from .orders import _place_order, place_order
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/automation", tags=["automation"])
+_last_valid_usd_inr_rate = DEFAULT_USD_INR_RATE
 
 
 class AutomationSettingsPayload(BaseModel):
@@ -62,7 +64,7 @@ class AutomationSettingsPayload(BaseModel):
 class AutomationScanPayload(BaseModel):
     market: Literal["INDIA", "CRYPTO"] = "CRYPTO"
     timeframe: Literal["1m", "5m", "15m", "1h"] = "15m"
-    limit: int = Field(default=10, ge=1, le=30)
+    limit: int = Field(default=10, ge=1, le=100)
 
 
 class AutoTradeExecutionLogEntry(BaseModel):
@@ -230,6 +232,8 @@ async def _usd_inr_rate(
     client: httpx.AsyncClient | None = None,
     semaphore: asyncio.Semaphore | None = None,
 ) -> float:
+    global _last_valid_usd_inr_rate
+
     @asynccontextmanager
     async def active_client():
         if client is not None:
@@ -238,27 +242,38 @@ async def _usd_inr_rate(
             async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as temporary:
                 yield temporary
 
-    async with active_client() as active:
-        if semaphore is None:
-            response = await active.get(
-                "https://api.exchangerate-api.com/v4/latest/USD",
-                timeout=8,
-            )
-        else:
-            async with semaphore:
+    try:
+        async with active_client() as active:
+            if semaphore is None:
                 response = await active.get(
                     "https://api.exchangerate-api.com/v4/latest/USD",
                     timeout=8,
                 )
-        response.raise_for_status()
-        data = response.json()
-    rate = float((data.get("rates") or {}).get("INR") or 0)
-    date_text = data.get("date")
-    if not date_text or not math.isfinite(rate) or rate <= 0:
-        raise ValueError("FX feed returned invalid USD/INR data")
-    updated = datetime.strptime(date_text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    if (datetime.now(timezone.utc) - updated).total_seconds() > 36 * 3600:
-        raise ValueError("FX feed is stale")
+            else:
+                async with semaphore:
+                    response = await active.get(
+                        "https://api.exchangerate-api.com/v4/latest/USD",
+                        timeout=8,
+                    )
+            response.raise_for_status()
+            data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("FX feed returned invalid USD/INR data")
+        rate = float((data.get("rates") or {}).get("INR") or 0)
+        date_text = data.get("date")
+        if not date_text or not math.isfinite(rate) or rate <= 0:
+            raise ValueError("FX feed returned invalid USD/INR data")
+        updated = datetime.strptime(date_text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - updated).total_seconds() > 36 * 3600:
+            raise ValueError("FX feed is stale")
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError, KeyError) as exc:
+        logger.warning(
+            "USD/INR feed unavailable; using fallback rate %.2f: %s",
+            _last_valid_usd_inr_rate,
+            type(exc).__name__,
+        )
+        return _last_valid_usd_inr_rate
+    _last_valid_usd_inr_rate = rate
     return rate
 
 
@@ -835,6 +850,9 @@ async def scan_for_opportunities(
         )[:payload.limit]
         category = "crypto"
         exchange = "COINDCX"
+    scanner_failed_pages = int(
+        getattr(scanner, "last_india_scan_failed_pages", 0) or 0
+    ) if payload.market == "INDIA" else 0
 
     news_snapshot = request.app.state.news_engine.snapshot()
     providers = news_snapshot.get("providers") or {}
@@ -861,18 +879,17 @@ async def scan_for_opportunities(
     ranked = sorted(
         (item for item in universe if item.get("eligible")),
         key=lambda item: (
-            bool(item.get("news_catalyst")),
-            abs(float(item.get("change_pct") or 0)),
-            float(item.get("rvol") or 0),
             float(item.get("turnover") or item.get("volume") or 0),
+            bool(item.get("news_catalyst")),
+            float(item.get("rvol") or 0),
+            abs(float(item.get("change_pct") or 0)),
         ),
         reverse=True,
     )
     if payload.market == "INDIA":
-        candidates = index_candidates + _select_india_stock_candidates(
-            ranked,
-            payload.limit,
-        )
+        selected_indices = index_candidates[:payload.limit]
+        stock_limit = max(0, payload.limit - len(selected_indices))
+        candidates = _select_india_stock_candidates(ranked, stock_limit) + selected_indices
     else:
         candidates = ranked[:payload.limit]
 
@@ -888,7 +905,7 @@ async def scan_for_opportunities(
         for row in universe
         if row.get("symbol")
     ]
-    semaphore = asyncio.Semaphore(5)
+    semaphore = asyncio.Semaphore(20)
     blocked: dict[str, int] = {}
     reports = []
     alert_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=max(1, len(candidates)))
@@ -1388,7 +1405,22 @@ async def scan_for_opportunities(
                 logger.warning("Server-side opportunity scan failed for %s: %s", item.get("symbol"), type(exc).__name__)
                 blocked["TRUSTED_DATA_UNAVAILABLE"] = blocked.get("TRUSTED_DATA_UNAVAILABLE", 0) + 1
 
-    await asyncio.gather(*(evaluate(item) for item in candidates))
+    async def evaluate_with_timeout(item: dict) -> None:
+        try:
+            await asyncio.wait_for(evaluate(item), timeout=20)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Server-side opportunity scan timed out for %s",
+                item.get("symbol"),
+            )
+            blocked["CANDIDATE_EVALUATION_TIMEOUT"] = (
+                blocked.get("CANDIDATE_EVALUATION_TIMEOUT", 0) + 1
+            )
+
+    for offset in range(0, len(candidates), 100):
+        await asyncio.gather(
+            *(evaluate_with_timeout(item) for item in candidates[offset:offset + 100])
+        )
     published = []
     while not alert_queue.empty():
         published.append(alert_queue.get_nowait())
@@ -1401,6 +1433,7 @@ async def scan_for_opportunities(
         "reports": reports,
         "opportunities": published,
         "blocked": blocked,
+        "scanner_failed_pages": scanner_failed_pages,
         "market": payload.market,
         "executionMode": "PAPER",
         "liveTradingEnabled": False,

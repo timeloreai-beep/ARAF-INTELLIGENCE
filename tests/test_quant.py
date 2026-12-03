@@ -47,6 +47,23 @@ def test_risk_guardian_blocks_per_trade_risk_over_cap():
     assert state.trades_count == 0
 
 
+def test_risk_guardian_converts_crypto_risk_with_fallback_fx_rate():
+    guardian = RiskGuardian()
+    allowed, reason, state = guardian.precheck_entry(
+        subject="crypto-fx-fallback",
+        entry_price=100,
+        stop_loss=90,
+        quantity=2,
+        is_auto_trade=False,
+        broker="COINDCX",
+        fx_to_inr=None,
+    )
+
+    assert not allowed
+    assert "PER_TRADE_RISK_CAP" in reason
+    assert state.trades_count == 0
+
+
 def test_risk_guardian_restores_persisted_daily_lock():
     guardian = RiskGuardian()
     state = guardian.restore_persisted(

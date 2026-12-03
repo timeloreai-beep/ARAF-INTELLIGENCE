@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..config import get_settings
 from ..dependencies import current_subject, get_risk_guardian
 from ..schemas import FastExitRequest, OrderReconcileRequest, OrderRequest
-from ..services.risk import RiskGuardian
+from ..services.risk import RiskGuardian, normalize_usd_inr_rate
 from ..services.cost_calculator import CostCalculator, BrokerType, SegmentType
 from ..quant.confluence import evaluate_five_layers
 from ..services.risk_persistence import (
@@ -548,7 +548,12 @@ async def _place_order_unlocked(
         entry_price = float(entry_price or 0)
 
         bid = ask = last_price = volume_24h = avg_volume_24h = high_24h = low_24h = open_price = None
-        fx_to_inr = 1.0
+        is_crypto = (opportunity.get("broker") or payload.exchange).upper() == "COINDCX"
+        fx_to_inr = (
+            normalize_usd_inr_rate(opportunity.get("fxToInr"))
+            if is_crypto
+            else 1.0
+        )
         lot_size = 1.0
         segment = payload.exchange
 

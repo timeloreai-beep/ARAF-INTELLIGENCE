@@ -9,6 +9,16 @@ from ..config import APEX_MAX_DAILY_SETUPS, DEFAULT_MAX_DAILY_TRADES, get_settin
 from .cost_calculator import CostCalculator, VetoResult, BrokerType, SegmentType
 from .scheduler import INDIA_TIMEZONE
 
+DEFAULT_USD_INR_RATE = 83.50
+
+
+def normalize_usd_inr_rate(value: object) -> float:
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_USD_INR_RATE
+    return rate if math.isfinite(rate) and rate > 0 else DEFAULT_USD_INR_RATE
+
 
 def _parse_risk_expiry(value: object) -> datetime:
     parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
@@ -207,6 +217,10 @@ class RiskGuardian:
         del is_auto_trade
         with self._lock:
             state = self._state_for(subject)
+            is_crypto = bool(broker and broker.upper() == "COINDCX")
+            effective_fx_to_inr = (
+                normalize_usd_inr_rate(fx_to_inr) if is_crypto else 1.0
+            )
             if not self._user_access.get(subject, True):
                 return False, "USER_ACCESS_NOT_ENTITLED", state
             if not all(math.isfinite(value) for value in (entry_price, stop_loss, quantity)):
@@ -259,7 +273,7 @@ class RiskGuardian:
                         stop_loss=stop_loss,
                         take_profit=take_profit,
                         quantity=quantity,
-                        fx_to_inr=fx_to_inr,
+                        fx_to_inr=effective_fx_to_inr,
                     )
 
                 if not cost_breakdown.is_viable:
@@ -290,7 +304,7 @@ class RiskGuardian:
                     return False, "DUPLICATE_ORDER_VETO: Same symbol/side within 5s cooldown", state
 
             risk_budget = state.capital_inr * state.max_per_trade_risk_pct / 100
-            risk_amount = abs(entry_price - stop_loss) * quantity
+            risk_amount = abs(entry_price - stop_loss) * quantity * effective_fx_to_inr
             if risk_amount > risk_budget:
                 return False, f"PER_TRADE_RISK_CAP: INR {risk_budget:.2f}", state
 

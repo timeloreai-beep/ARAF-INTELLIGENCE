@@ -116,7 +116,7 @@ def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch)
             return None
 
         def json(self):
-            count = min(50, 623 - self.start)
+            count = min(100, 623 - self.start)
             return {
                 "totalCount": 623,
                 "data": [
@@ -143,9 +143,55 @@ def test_india_scanner_paginates_until_the_full_market_is_exhausted(monkeypatch)
     result = asyncio.run(UniverseScanner().scan_india_tradingview())
 
     assert len(result) == 623
-    assert calls[0] == [0, 49]
+    assert calls[0] == [0, 99]
     assert calls[-1] == [600, 622]
-    assert all(end - start + 1 <= 50 for start, end in calls)
+    assert all(end - start + 1 <= 100 for start, end in calls)
+
+
+def test_india_scanner_keeps_successful_pages_when_another_page_fails(monkeypatch):
+    class Response:
+        def __init__(self, start):
+            self.start = start
+
+        def raise_for_status(self):
+            if self.start == 100:
+                raise httpx.HTTPError("transient page failure")
+
+        def json(self):
+            count = min(100, 250 - self.start)
+            return {
+                "totalCount": 250,
+                "data": [
+                    {"s": f"NSE:EQ{index}", "d": [
+                        f"EQ{index}", f"Equity {index}", "NSE", 100, 1, 50000,
+                        1, 2, 50, 0, 0, "Test", 101, 99,
+                    ]}
+                    for index in range(self.start, self.start + count)
+                ],
+            }
+
+    class ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, *, json, **_kwargs):
+            return Response(json["range"][0])
+
+    monkeypatch.setattr(
+        scanner_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: ClientSession(),
+    )
+    scanner = UniverseScanner()
+    result = asyncio.run(scanner.scan_india_tradingview())
+
+    assert len(result) == 150
+    assert scanner.last_india_scan_failed_pages == 1
+    assert result[0]["symbol"] == "EQ0"
+    assert result[-1]["symbol"] == "EQ249"
 
 
 def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty(monkeypatch):
