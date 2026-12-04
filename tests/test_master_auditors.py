@@ -130,6 +130,57 @@ def test_master_scan_cycle_updates_all_six_admin_statuses(monkeypatch):
     )
 
 
+def test_india_master_scan_requests_full_universe_without_limit(monkeypatch):
+    from backend.app import main
+
+    calls = []
+
+    class Scanner:
+        async def scan_india_tradingview(self, limit):
+            calls.append(limit)
+            return [{"symbol": "RELIANCE"}]
+
+    class Shoonya:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def login(self):
+            pass
+
+        async def get_historical_candles(self, *_args, **_kwargs):
+            return [{"close": 100.0} for _ in range(30)]
+
+    app = SimpleNamespace(state=SimpleNamespace(
+        universe_scanner=Scanner(),
+        redis=None,
+        cpu_executor=None,
+        market_master_statuses={},
+    ))
+    monkeypatch.setattr(main, "get_india_market_status", lambda: {"is_open": True})
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: SimpleNamespace(
+            shoonya_api_key="key",
+            shoonya_user_id="user",
+            shoonya_password="password",
+            shoonya_totp_secret="secret",
+        ),
+    )
+    monkeypatch.setattr(main, "ShoonyaAdapter", Shoonya)
+    monkeypatch.setattr(main, "evaluate_market_masters", lambda *_args: {})
+    monkeypatch.setattr(
+        main,
+        "run_cpu",
+        lambda _executor, fn, *args: asyncio.sleep(0, result=fn(*args)),
+    )
+    monkeypatch.setattr(main, "_update_master_market_statuses", lambda *_args, **_kwargs: None)
+
+    asyncio.run(main._scan_master_market(app, "INDIA"))
+
+    assert calls == [None]
+
+
 def test_crypto_master_scan_uses_coindcx_candles_when_universe_discovery_fails(monkeypatch):
     from backend.app import main
 

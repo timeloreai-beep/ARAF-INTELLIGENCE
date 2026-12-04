@@ -65,7 +65,7 @@ _INDEX_YAHOO_SYMBOLS = {
     "SENSEX": "^BSESN",
 }
 _SCRIP_EXCHANGES = ("NSE", "BSE", "NFO", "BFO")
-_BATCH_SIZE = 50
+_BATCH_SIZE = 200
 _SQLITE_CONNECTIONS = threading.local()
 
 
@@ -214,6 +214,7 @@ class InstrumentCatalogue:
         self.http_client: httpx.AsyncClient | None = None
         self.request_semaphore: asyncio.Semaphore | None = None
         self._fts_enabled = self._initialize_database()
+        self._counts = self._read_counts()
         self._status = "seed"
         self._loaded_at = 0.0
         self._lock = asyncio.Lock()
@@ -481,19 +482,8 @@ class InstrumentCatalogue:
                     raise
                 return self._search_like(connection, needle, exchange, page, page_size)
 
-            counts = {
-                row["exchange"]: row["count"]
-                for row in connection.execute(
-                    "SELECT exchange, COUNT(*) AS count FROM instruments GROUP BY exchange"
-                )
-            }
-            counts = {
-                exchange: counts.get(exchange, 0)
-                for exchange in (*_SCRIP_EXCHANGES, "BINANCE", "COINDCX")
-            }
-            catalogue_size = connection.execute(
-                "SELECT COUNT(*) FROM instruments"
-            ).fetchone()[0]
+            counts = self._counts
+            catalogue_size = sum(counts.values())
         return {
             "success": True,
             "items": [self._format_result(row) for row in rows],
@@ -545,19 +535,8 @@ class InstrumentCatalogue:
                 (page - 1) * page_size,
             ],
         ).fetchall()
-        counts = {
-            row["exchange"]: row["count"]
-            for row in connection.execute(
-                "SELECT exchange, COUNT(*) AS count FROM instruments GROUP BY exchange"
-            )
-        }
-        counts = {
-            exchange: counts.get(exchange, 0)
-            for exchange in (*_SCRIP_EXCHANGES, "BINANCE", "COINDCX")
-        }
-        catalogue_size = connection.execute(
-            "SELECT COUNT(*) FROM instruments"
-        ).fetchone()[0]
+        counts = self._counts
+        catalogue_size = sum(counts.values())
         return {
             "success": True,
             "items": [self._format_result(row) for row in rows],
@@ -615,7 +594,7 @@ class InstrumentCatalogue:
         )
 
     async def coverage(self) -> dict[str, Any]:
-        counts = await asyncio.to_thread(self._read_counts)
+        counts = self._counts
         return {
             "catalogueSize": sum(counts.values()),
             "catalogueCounts": counts,

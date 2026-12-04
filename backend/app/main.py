@@ -453,7 +453,7 @@ async def _scan_master_market(app: FastAPI, market: str) -> None:
                 )
                 return
             universe = await asyncio.wait_for(
-                scanner.scan_india_tradingview(500),
+                scanner.scan_india_tradingview(None),
                 timeout=20,
             )
             if not universe:
