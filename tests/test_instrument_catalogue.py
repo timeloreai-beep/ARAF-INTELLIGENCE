@@ -30,6 +30,30 @@ def test_catalogue_creates_symbol_and_name_search_indexes(tmp_path):
     assert {"idx_symbol", "idx_name"}.issubset(indexes)
 
 
+def test_catalogue_seeds_full_emergency_universe_without_network(tmp_path):
+    database_path = tmp_path / "catalogue.sqlite"
+    catalogue = InstrumentCatalogue(database_path)
+
+    counts = asyncio.run(catalogue.coverage())["catalogueCounts"]
+    with sqlite3.connect(database_path) as connection:
+        symbols = {
+            (exchange, symbol)
+            for exchange, symbol in connection.execute(
+                "SELECT exchange, symbol FROM instruments"
+            )
+        }
+
+    assert counts["NSE"] >= 100
+    assert counts["BSE"] >= 6
+    assert counts["BINANCE"] >= 50
+    assert counts["COINDCX"] >= 50
+    assert ("NSE", "NIFTY") in symbols
+    assert ("NSE", "RELIANCE") in symbols
+    assert ("NSE", "TCS") in symbols
+    assert ("BINANCE", "BTCUSDT") in symbols
+    assert ("COINDCX", "SOLUSDT") in symbols
+
+
 def test_search_api_uses_complete_local_catalogue(monkeypatch, tmp_path):
     async def iter_scrip_master_batches(_adapter, exchange, *, batch_size):
         if exchange == "NSE":
@@ -83,18 +107,17 @@ def test_search_api_uses_complete_local_catalogue(monkeypatch, tmp_path):
             params={"q": "BTC", "exchange": "COINDCX"},
         ).json()
 
-    assert mrf["totalMatches"] == 1201
+    assert mrf["totalMatches"] == 1202
     assert mrf["items"][0]["orderKey"] == "MRF"
     assert suzlon["items"][0]["symbol"] == "BSE:SUZLON"
     assert crypto["items"][0]["orderKey"] == "BTCUSDT"
-    assert mrf["catalogueCounts"] == {
-        "NSE": 5,
-        "BSE": 2,
-        "NFO": 1200,
-        "BFO": 0,
-        "BINANCE": 3,
-        "COINDCX": 3,
-    }
+    counts = mrf["catalogueCounts"]
+    assert counts["NSE"] >= 100
+    assert counts["BSE"] >= 6
+    assert counts["NFO"] == 1200
+    assert counts["BFO"] == 0
+    assert counts["BINANCE"] >= 50
+    assert counts["COINDCX"] >= 50
 
 
 def test_search_api_returns_popular_seed_symbols_without_waiting_for_catalogue(monkeypatch, tmp_path):

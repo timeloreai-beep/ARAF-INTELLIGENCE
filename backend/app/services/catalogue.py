@@ -12,6 +12,12 @@ from typing import Any
 import httpx
 
 from ..brokers.shoonya import ShoonyaAdapter
+from .scanner import (
+    _BSE_FALLBACK_SYMBOLS,
+    _CRYPTO_FALLBACK_SYMBOLS,
+    _INDIA_INDEXES,
+    _NSE_FALLBACK_SYMBOLS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,19 +40,24 @@ _BINANCE_HEADERS = {
 }
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_FALLBACK_INSTRUMENTS = (
-    ("NIFTY", "NSE", "Nifty 50", "NIFTY", "", "index"),
-    ("BANKNIFTY", "NSE", "Nifty Bank", "BANKNIFTY", "", "index"),
-    ("SENSEX", "BSE", "BSE Sensex", "SENSEX", "", "index"),
-    ("MRF", "NSE", "MRF Limited", "MRF", "", "indian"),
-    ("SBIN", "NSE", "State Bank of India", "SBIN", "", "indian"),
-    ("RELIANCE", "NSE", "Reliance Industries", "RELIANCE", "", "indian"),
-    ("BTCUSDT", "BINANCE", "Bitcoin / USDT", "BTCUSDT", "", "crypto"),
-    ("ETHUSDT", "BINANCE", "Ethereum / USDT", "ETHUSDT", "", "crypto"),
-    ("SOLUSDT", "BINANCE", "Solana / USDT", "SOLUSDT", "", "crypto"),
-    ("BTCUSDT", "COINDCX", "Bitcoin / USDT", "BTCUSDT", "", "crypto"),
-    ("ETHUSDT", "COINDCX", "Ethereum / USDT", "ETHUSDT", "", "crypto"),
-    ("SOLUSDT", "COINDCX", "Solana / USDT", "SOLUSDT", "", "crypto"),
+_FALLBACK_INSTRUMENTS = tuple(
+    [
+        (symbol, "NSE", symbol, symbol, "", "indian")
+        for symbol in _NSE_FALLBACK_SYMBOLS
+    ]
+    + [
+        (symbol, "BSE", symbol, symbol, "", "indian")
+        for symbol in _BSE_FALLBACK_SYMBOLS
+    ]
+    + [
+        (symbol, exchange, name, symbol, "", "index")
+        for symbol, exchange, _yahoo_symbol, name in _INDIA_INDEXES
+    ]
+    + [
+        (symbol, provider, f"{symbol[:-4]} / USDT", symbol, "", "crypto")
+        for provider in ("BINANCE", "COINDCX")
+        for symbol in _CRYPTO_FALLBACK_SYMBOLS
+    ]
 )
 _INDEX_YAHOO_SYMBOLS = {
     "NIFTY": "^NSEI",
@@ -451,11 +462,19 @@ class InstrumentCatalogue:
                     FROM {source}
                     WHERE {where}
                     ORDER BY CASE WHEN i.symbol = ? THEN 0
-                                  WHEN i.symbol LIKE ? THEN 1 ELSE 2 END,
+                                  WHEN i.kind = 'crypto' AND i.symbol = ? THEN 1
+                                  WHEN i.symbol LIKE ? THEN 2 ELSE 3 END,
                              i.symbol
                     LIMIT ? OFFSET ?
                     """,
-                    [*parameters, needle.upper(), f"{needle.upper()}%", page_size, (page - 1) * page_size],
+                    [
+                        *parameters,
+                        needle.upper(),
+                        f"{needle.upper()}USDT",
+                        f"{needle.upper()}%",
+                        page_size,
+                        (page - 1) * page_size,
+                    ],
                 ).fetchall()
             except sqlite3.OperationalError:
                 if not use_fts:
@@ -512,11 +531,19 @@ class InstrumentCatalogue:
             FROM instruments i
             WHERE {where}
             ORDER BY CASE WHEN i.symbol = ? THEN 0
-                          WHEN i.symbol LIKE ? THEN 1 ELSE 2 END,
+                          WHEN i.kind = 'crypto' AND i.symbol = ? THEN 1
+                          WHEN i.symbol LIKE ? THEN 2 ELSE 3 END,
                      i.symbol
             LIMIT ? OFFSET ?
             """,
-            [*parameters, needle.upper(), f"{needle.upper()}%", page_size, (page - 1) * page_size],
+            [
+                *parameters,
+                needle.upper(),
+                f"{needle.upper()}USDT",
+                f"{needle.upper()}%",
+                page_size,
+                (page - 1) * page_size,
+            ],
         ).fetchall()
         counts = {
             row["exchange"]: row["count"]

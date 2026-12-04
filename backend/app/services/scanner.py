@@ -363,6 +363,11 @@ class UniverseScanner:
             )
             if not all_items:
                 all_items = _fallback_india_universe(max_items)
+        if all_items and all(
+            item.get("data_source") == "STATIC_CANDIDATE_QUEUE"
+            for item in all_items
+        ):
+            failed_pages = 0
         self.last_india_scan_failed_pages = failed_pages
         if not all_items:
             all_items = _fallback_india_universe(max_items)

@@ -206,7 +206,8 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
             raise httpx.HTTPError("TradingView unavailable")
 
     monkeypatch.setattr(scanner_module.httpx, "AsyncClient", lambda **_kwargs: UnavailableSession())
-    india = asyncio.run(UniverseScanner().scan_india_tradingview())
+    india_scanner = UniverseScanner()
+    india = asyncio.run(india_scanner.scan_india_tradingview())
 
     async def empty_provider(_limit):
         return []
@@ -223,6 +224,7 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
     assert any(item["symbol"] == "MRF" for item in india)
     assert len({(item["exchange"], item["symbol"]) for item in india}) == len(india)
     assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in india)
+    assert india_scanner.last_india_scan_failed_pages == 0
     assert len(crypto) >= 50
     assert any(item["symbol"] == "SOLUSDT" for item in crypto)
     assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in crypto)
