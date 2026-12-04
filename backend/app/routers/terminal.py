@@ -25,6 +25,19 @@ _YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/"
 _YAHOO_SEARCH_URL = "https://query1.finance.yahoo.com/v1/finance/search"
 _BINANCE_SPOT_URL = "https://data-api.binance.vision"
 _BINANCE_FUTURES_URL = "https://fapi.binance.com"
+_BINANCE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/json,application/xhtml+xml,application/xml;"
+        "q=0.9,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.5",
+    "Connection": "keep-alive",
+}
 _SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9^.=/_-]{1,40}$")
 _INTERVALS = {"1m", "5m", "15m", "60m", "1d"}
 _INDEX_SYMBOLS = {
@@ -230,7 +243,7 @@ async def crypto_tickers(
                 client,
                 f"{_BINANCE_SPOT_URL}/api/v3/ticker/24hr",
                 semaphore=semaphore,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                headers=_BINANCE_HEADERS,
                 timeout=10,
             )
             response.raise_for_status()

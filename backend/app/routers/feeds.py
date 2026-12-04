@@ -53,6 +53,19 @@ _YAHOO_INTERVAL_MS = {
 }
 _BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 _COINDCX_CANDLES_URL = "https://public.coindcx.com/market_data/candles"
+_BINANCE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/json,application/xhtml+xml,application/xml;"
+        "q=0.9,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.5",
+    "Connection": "keep-alive",
+}
 
 
 @asynccontextmanager
@@ -177,7 +190,7 @@ async def _crypto_candles(client: httpx.AsyncClient, symbol: str, interval: str)
         response = await client.get(
             _BINANCE_KLINES_URL,
             params={"symbol": symbol, "interval": interval, "limit": 500},
-            headers=_BROWSER_HEADERS,
+            headers=_BINANCE_HEADERS,
         )
         response.raise_for_status()
         candles = _closed_binance_candles(response.json(), now_ms)

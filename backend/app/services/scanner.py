@@ -18,6 +18,19 @@ _BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Accept": "application/json",
 }
+_BINANCE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/json,application/xhtml+xml,application/xml;"
+        "q=0.9,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.5",
+    "Connection": "keep-alive",
+}
 _NSE_FALLBACK_SYMBOLS = tuple(
     """
     RELIANCE TCS HDFCBANK ICICIBANK INFY SBIN BHARTIARTL ITC LT AXISBANK
@@ -380,26 +393,29 @@ class UniverseScanner:
         for name, fetch in providers:
             try:
                 universe = await fetch(limit)
-            except (
-                httpx.HTTPError,
-                asyncio.TimeoutError,
-                RuntimeError,
-                TypeError,
-                ValueError,
-            ) as exc:
+                if not isinstance(universe, list):
+                    raise TypeError("Crypto scanner provider returned a non-list result")
+                universe = [dict(item) for item in universe if isinstance(item, dict)]
+                if not universe:
+                    logger.warning("Crypto scanner provider %s returned no usable markets", name)
+                    continue
+            except Exception as exc:
                 last_error = exc
-                logger.warning("Crypto scanner provider %s failed: %s", name, exc)
-                continue
-            if not isinstance(universe, list):
-                last_error = TypeError("Crypto scanner provider returned a non-list result")
-                logger.warning("Crypto scanner provider %s returned an invalid result", name)
-                continue
-            universe = [dict(item) for item in universe if isinstance(item, dict)]
-            if not universe:
-                logger.warning("Crypto scanner provider %s returned no usable markets", name)
+                logger.warning(
+                    "Crypto scanner provider %s failed; trying next provider (%s)",
+                    name,
+                    type(exc).__name__,
+                )
                 continue
             self._universe_cache[cache_key] = (time.monotonic(), universe)
             return [dict(item) for item in universe]
+
+        if cached:
+            logger.warning(
+                "Crypto providers failed; returning cached market universe (%s)",
+                type(last_error).__name__ if last_error else "empty provider responses",
+            )
+            return [dict(item) for item in cached[1]]
 
         logger.warning(
             "All public crypto ticker providers failed; using seeded candidate universe: %s",
@@ -417,7 +433,7 @@ class UniverseScanner:
         rows = await self._request_json(
             "get",
             _BINANCE_TICKER_24HR_URL,
-            headers=_BROWSER_HEADERS,
+            headers=_BINANCE_HEADERS,
             timeout=15,
         )
         if not isinstance(rows, list):

@@ -19,6 +19,19 @@ _BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Accept": "application/json",
 }
+_BINANCE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/json,application/xhtml+xml,application/xml;"
+        "q=0.9,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.5",
+    "Connection": "keep-alive",
+}
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _FALLBACK_INSTRUMENTS = (
@@ -212,12 +225,13 @@ class InstrumentCatalogue:
             yield client
 
     async def _get_json(self, url: str) -> Any:
+        headers = _BINANCE_HEADERS if "data-api.binance.vision" in url else _BROWSER_HEADERS
         async with self._client() as client:
             if self.request_semaphore is None:
-                response = await client.get(url, headers=_BROWSER_HEADERS)
+                response = await client.get(url, headers=headers)
             else:
                 async with self.request_semaphore:
-                    response = await client.get(url, headers=_BROWSER_HEADERS)
+                    response = await client.get(url, headers=headers)
             response.raise_for_status()
             return response.json()
 

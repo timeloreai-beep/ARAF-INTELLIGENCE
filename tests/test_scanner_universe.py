@@ -273,7 +273,22 @@ def test_crypto_scanner_falls_back_to_coindcx_when_binance_is_blocked(monkeypatc
 
         async def get(self, url, **kwargs):
             calls.append(url)
-            if "data-api.binance.vision" in url or "coindcx.com" in url:
+            if "data-api.binance.vision" in url:
+                assert kwargs["headers"] == scanner_module._BINANCE_HEADERS
+                assert kwargs["headers"] == {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": (
+                        "text/html,application/json,application/xhtml+xml,"
+                        "application/xml;q=0.9,*/*;q=0.8"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.5",
+                    "Connection": "keep-alive",
+                }
+            if "coindcx.com" in url:
                 assert kwargs["headers"]["User-Agent"] == (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
                 )
@@ -380,6 +395,45 @@ def test_crypto_scanner_skips_malformed_provider_results(monkeypatch):
 
     assert calls == ["coindcx"]
     assert result == [{"symbol": "BTCUSDT", "data_source": "coindcx"}]
+
+
+def test_crypto_scanner_falls_back_after_unexpected_provider_exception(monkeypatch):
+    scanner = UniverseScanner()
+    calls = []
+
+    async def unexpected(_limit):
+        raise IndexError("unexpected provider failure")
+
+    async def coindcx(_limit):
+        calls.append("coindcx")
+        return [{"symbol": "BTCUSDT", "data_source": "coindcx"}]
+
+    async def unused(_limit):
+        raise AssertionError("later providers should not be called")
+
+    monkeypatch.setattr(scanner, "_scan_crypto_binance", unexpected)
+    monkeypatch.setattr(scanner, "_scan_crypto_coindcx", coindcx)
+    monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", unused)
+
+    assert asyncio.run(scanner.scan_crypto(limit=1)) == [
+        {"symbol": "BTCUSDT", "data_source": "coindcx"}
+    ]
+    assert calls == ["coindcx"]
+
+
+def test_crypto_scanner_uses_stale_cached_universe_after_provider_failures(monkeypatch):
+    scanner = UniverseScanner()
+    cached = [{"symbol": "BTCUSDT", "data_source": "cached"}]
+    scanner._universe_cache["crypto:1"] = (0, cached)
+
+    async def unavailable(_limit):
+        raise IndexError("unexpected provider failure")
+
+    monkeypatch.setattr(scanner, "_scan_crypto_binance", unavailable)
+    monkeypatch.setattr(scanner, "_scan_crypto_coindcx", unavailable)
+    monkeypatch.setattr(scanner, "_scan_crypto_coinpaprika", unavailable)
+
+    assert asyncio.run(scanner.scan_crypto(limit=1)) == cached
 
 
 def test_crypto_closed_candles_use_coindcx_futures_pair_and_closed_rows(monkeypatch):
