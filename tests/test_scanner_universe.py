@@ -231,6 +231,34 @@ def test_scanners_seed_nonempty_candidate_queues_when_market_providers_are_empty
     assert all(item["price"] == 0 for item in crypto)
 
 
+@pytest.mark.parametrize("market", ["INDIA", "CRYPTO"])
+def test_universe_scan_timeout_cancels_provider_and_returns_seed_candidates(monkeypatch, market):
+    monkeypatch.setattr(scanner_module, "UNIVERSE_SCAN_TIMEOUT_SECONDS", 0.01)
+    scanner = UniverseScanner()
+    provider_cancelled = False
+
+    async def hanging_provider(*_args, **_kwargs):
+        nonlocal provider_cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            provider_cancelled = True
+            raise
+
+    if market == "INDIA":
+        monkeypatch.setattr(scanner, "_request_json", hanging_provider)
+        scan = scanner.scan_india_tradingview()
+    else:
+        monkeypatch.setattr(scanner, "_scan_crypto_binance", hanging_provider)
+        scan = scanner.scan_crypto()
+
+    result = asyncio.run(scan)
+
+    assert provider_cancelled
+    assert result
+    assert all(item["data_source"] == "STATIC_CANDIDATE_QUEUE" for item in result)
+
+
 def test_crypto_scanner_falls_back_to_coindcx_when_binance_is_blocked(monkeypatch):
     calls = []
 

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 logger = logging.getLogger(__name__)
 
+UNIVERSE_SCAN_TIMEOUT_SECONDS = 15
 _BINANCE_TICKER_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
 _COINDCX_TICKER_URL = "https://api.coindcx.com/exchange/ticker"
 _BROWSER_HEADERS = {
@@ -195,6 +196,23 @@ class UniverseScanner:
             return response.json()
 
     async def scan_india_tradingview(self, max_items: int | None = None) -> list[dict]:
+        try:
+            return await asyncio.wait_for(
+                self._scan_india_tradingview(max_items),
+                timeout=UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "TradingView India universe scan timed out after %s seconds; using seeded candidate universe",
+                UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
+            self.last_india_scan_failed_pages = 1
+            universe = _fallback_india_universe(max_items)
+            cache_key = f"india:{max_items if max_items is not None else 'full'}"
+            self._universe_cache[cache_key] = (time.monotonic(), universe)
+            return [dict(item) for item in universe]
+
+    async def _scan_india_tradingview(self, max_items: int | None = None) -> list[dict]:
         if max_items is not None and max_items < 1:
             raise ValueError("max_items must be positive or None")
         cache_key = f"india:{max_items if max_items is not None else 'full'}"
@@ -384,6 +402,21 @@ class UniverseScanner:
         return [dict(item) for item in universe]
 
     async def scan_crypto(self, limit: int | None = None) -> list[dict]:
+        try:
+            return await asyncio.wait_for(
+                self._scan_crypto(limit),
+                timeout=UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Crypto universe scan timed out after %s seconds; using seeded candidate universe",
+                UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
+            universe = _fallback_crypto_universe(limit)
+            self._universe_cache[f"crypto:{limit}"] = (time.monotonic(), universe)
+            return [dict(item) for item in universe]
+
+    async def _scan_crypto(self, limit: int | None = None) -> list[dict]:
         cache_key = f"crypto:{limit}"
         cached = self._universe_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < 30:

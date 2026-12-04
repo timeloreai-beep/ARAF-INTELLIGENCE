@@ -373,6 +373,8 @@ MASTER_STATUS_MARKETS = {
     "INDIA": ("araf", "auto_indian", "manual_mother"),
     "CRYPTO": ("aahil", "auto_crypto", "manual_father"),
 }
+MASTER_STATUS_STALE_GRACE_SECONDS = 120
+BACKGROUND_SCANNER_REQUEST_CONCURRENCY = 3
 
 
 def _update_master_market_statuses(
@@ -396,7 +398,29 @@ def _update_master_market_statuses(
     }
     auditors = (evaluation or {}).get("auditors") or {}
     statuses = getattr(app.state, "market_master_statuses", {})
+    now = datetime.now(timezone.utc)
     for status_key in MASTER_STATUS_MARKETS[market]:
+        previous = statuses.get(status_key, {})
+        if status == "DEGRADED" and previous.get("status") == "ACTIVE":
+            last_scan = previous.get("last_scan_at") or previous.get("updated_at")
+            try:
+                last_scan_at = datetime.fromisoformat(str(last_scan).replace("Z", "+00:00"))
+                if last_scan_at.tzinfo is None:
+                    last_scan_at = last_scan_at.replace(tzinfo=timezone.utc)
+                age = (now - last_scan_at).total_seconds()
+            except (TypeError, ValueError):
+                age = MASTER_STATUS_STALE_GRACE_SECONDS + 1
+            if (
+                previous.get("state") in {"LIVE", "STALE"}
+                and 0 <= age <= MASTER_STATUS_STALE_GRACE_SECONDS
+            ):
+                statuses[status_key] = {
+                    **previous,
+                    "state": "STALE",
+                    "detail": detail or "Live scan delayed; retaining last successful status",
+                    "updated_at": updated_at,
+                }
+                continue
         verdict = auditors.get(auditor_names[status_key], {})
         statuses[status_key] = {
             "status": status,
@@ -414,6 +438,15 @@ def _update_master_market_statuses(
 
 
 async def _scan_master_market(app: FastAPI, market: str) -> None:
+    lock = getattr(app.state, "master_scan_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.master_scan_lock = lock
+    async with lock:
+        await _scan_master_market_once(app, market)
+
+
+async def _scan_master_market_once(app: FastAPI, market: str) -> None:
     scanner = app.state.universe_scanner
     timestamp = datetime.now(timezone.utc).isoformat()
     try:
@@ -542,10 +575,9 @@ async def _universe_master_scan_worker(app: FastAPI) -> None:
 
 async def _run_master_scan_cycle(app: FastAPI) -> None:
     try:
-        await asyncio.gather(
-            _scan_master_market(app, "CRYPTO"),
-            _scan_master_market(app, "INDIA"),
-        )
+        await _scan_master_market(app, "CRYPTO")
+        await asyncio.sleep(1)
+        await _scan_master_market(app, "INDIA")
     finally:
         gc.collect()
 
@@ -563,6 +595,10 @@ async def lifespan(app: FastAPI):
         thread_name_prefix="araf-cpu",
     )
     app.state.scanner_queue = asyncio.Queue(maxsize=2)
+    app.state.master_scan_lock = asyncio.Lock()
+    app.state.scanner_request_semaphore = asyncio.Semaphore(
+        BACKGROUND_SCANNER_REQUEST_CONCURRENCY
+    )
     instrument_catalogue.configure_runtime(
         app.state.http_client,
         app.state.external_request_semaphore,
@@ -591,7 +627,7 @@ async def lifespan(app: FastAPI):
         )
     app.state.universe_scanner = UniverseScanner(
         http_client=app.state.http_client,
-        request_semaphore=app.state.external_request_semaphore,
+        request_semaphore=app.state.scanner_request_semaphore,
     )
     app.state.paper_lifecycle_ready = False
     app.state.news_engine = NewsEngine(

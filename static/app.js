@@ -3866,6 +3866,8 @@ let DYNAMIC_SCAN_CACHE = [];
 let SCANNER_UNIVERSE_COUNT = 0;
 let lastScannerRunTs = 0;
 let isDeepScanRunning = false;
+let scannerFallbackTimer = null;
+let scannerFallbackShown = false;
 let DEEP_SCAN_ROTATION_CURSOR = { indian: 0, crypto: 0 };
 const DEEP_ANALYZED_SYMBOLS_SET = new Set();
 let SCANNER_COVERAGE = {
@@ -4095,6 +4097,36 @@ function updateUniverseCoverageDashboard() {
     }
 }
 
+function showScannerSeedFallback() {
+    if (DYNAMIC_SCAN_CACHE.length) return;
+    scannerFallbackShown = true;
+    if (scannerFallbackTimer) {
+        clearTimeout(scannerFallbackTimer);
+        scannerFallbackTimer = null;
+    }
+    const seedCount = MASTER_ASSETS.length;
+    const nseCount = MASTER_ASSETS.filter(asset => asset.symbol.startsWith("NSE:")).length;
+    const bseCount = MASTER_ASSETS.filter(asset => asset.symbol.startsWith("BSE:")).length;
+    const cryptoCount = MASTER_ASSETS.filter(
+        asset => asset.category === "crypto" || asset.category === "commodity"
+    ).length;
+    SCANNER_COVERAGE = {
+        ...SCANNER_COVERAGE,
+        expectedUniverse: seedCount,
+        discovered: seedCount,
+        scanAttempted: seedCount,
+        baselineScanned: seedCount,
+        eligibleCount: seedCount,
+        nseCount,
+        bseCount,
+        cryptoCount,
+        source: "STATIC_SEED_CANDIDATES"
+    };
+    SCANNER_UNIVERSE_COUNT = seedCount;
+    updateUniverseCoverageDashboard();
+    if (!GLOBAL_SEARCH_STATE.query) renderDynamicScanner();
+}
+
 async function runFullMarketDiamondScan(isManual = false) {
     if (isDeepScanRunning) return;
     isDeepScanRunning = true;
@@ -4107,15 +4139,17 @@ async function runFullMarketDiamondScan(isManual = false) {
         const [indP1Res, binRes] = await Promise.allSettled([
             secureApiCall("deep_scanner", {
                 method: "GET",
-                query: "eligibleOnly=1&page=1&pageSize=500"
+                query: "eligibleOnly=1&page=1&pageSize=500",
+                timeoutMs: 5000
             }).then(r => r.ok ? r.data : null).catch(() => null),
-            secureApiCall("crypto_tickers").then(async r => {
+            secureApiCall("crypto_tickers", { timeoutMs: 5000 }).then(async r => {
                 if (r.ok && Array.isArray(r.data?.items) && r.data.items.length) {
                     return { items: r.data.items, source: r.data.source || "BINANCE_SPOT_PUBLIC" };
                 }
                 const fallback = await secureApiCall("deep_scanner", {
                     method: "GET",
-                    query: "market=CRYPTO&eligibleOnly=1&page=1&pageSize=500"
+                    query: "market=CRYPTO&eligibleOnly=1&page=1&pageSize=500",
+                    timeoutMs: 5000
                 });
                 return fallback.ok && Array.isArray(fallback.data?.items)
                     ? { items: fallback.data.items, source: fallback.data.source, universeCount: fallback.data.universeCount }
@@ -4170,7 +4204,8 @@ async function runFullMarketDiamondScan(isManual = false) {
                     for (let p = startPage; p <= endPage; p++) {
                         extraCalls.push(secureApiCall("deep_scanner", {
                             method: "GET",
-                            query: `eligibleOnly=1&page=${p}&pageSize=500`
+                            query: `eligibleOnly=1&page=${p}&pageSize=500`,
+                            timeoutMs: 5000
                         }).then(r => r.ok ? r.data : null).catch(() => null));
                     }
                     const extraRes = await Promise.allSettled(extraCalls);
@@ -4282,7 +4317,34 @@ async function runFullMarketDiamondScan(isManual = false) {
             }
         }
 
-        DYNAMIC_SCAN_CACHE = universeItems;
+        if (universeItems.length) {
+            DYNAMIC_SCAN_CACHE = universeItems;
+            scannerFallbackShown = false;
+            if (scannerFallbackTimer) {
+                clearTimeout(scannerFallbackTimer);
+                scannerFallbackTimer = null;
+            }
+            SCANNER_COVERAGE = {
+                ...SCANNER_COVERAGE,
+                expectedUniverse: expectedInd + cryptoScannedCount,
+                discovered: discoveredInd + cryptoScannedCount,
+                scanAttempted: baselineInd + cryptoScannedCount,
+                baselineScanned: baselineInd + cryptoScannedCount,
+                eligibleCount: eligibleInd + cryptoEligibleCount,
+                skippedCount: skippedInd,
+                failedCount: failedInd,
+                coverageGap: gapInd,
+                nseCount: nseCnt,
+                bseCount: bseCnt,
+                cryptoCount: cryptoScannedCount,
+                catalogueSize,
+                catalogueCounts,
+                asOf: indAsOf || Date.now(),
+                source: indSource
+            };
+            updateUniverseCoverageDashboard();
+            if (!GLOBAL_SEARCH_STATE.query) renderDynamicScanner();
+        }
 
         // Fair Rotating Deep-Analysis Queue (No starvation!)
         const indPool = universeItems.filter(x => x.category === "indian" && x.eligible !== false);
@@ -4381,7 +4443,9 @@ async function runFullMarketDiamondScan(isManual = false) {
             });
         }
 
-        DYNAMIC_SCAN_CACHE = universeItems;
+        if (universeItems.length) {
+            DYNAMIC_SCAN_CACHE = universeItems;
+        }
         SCANNER_COVERAGE = {
             expectedUniverse: expectedInd + cryptoScannedCount,
             discovered: discoveredInd + cryptoScannedCount,
@@ -4400,6 +4464,7 @@ async function runFullMarketDiamondScan(isManual = false) {
             asOf: indAsOf || Date.now(),
             source: indSource
         };
+        if (!universeItems.length && scannerFallbackShown) showScannerSeedFallback();
         SCANNER_UNIVERSE_COUNT = SCANNER_COVERAGE.baselineScanned;
         lastScannerRunTs = Date.now();
         updateUniverseCoverageDashboard();
@@ -4687,6 +4752,17 @@ function renderDynamicScanner(customList = null) {
 
     const sourcePool = customList || DYNAMIC_SCAN_CACHE;
     if (!sourcePool || sourcePool.length === 0) {
+        if (!customList && scannerFallbackShown) {
+            container.innerHTML = `<div class="groww-card p-6 text-center space-y-2 bg-white">
+                <i class="fa-solid fa-layer-group text-2xl text-[#00d09c]"></i>
+                <p class="text-xs font-bold text-slate-800">Showing ${SCANNER_COVERAGE.baselineScanned} core seed candidates while live data loads.</p>
+                <p class="text-[10px] text-slate-500 font-mono">NSE: ${SCANNER_COVERAGE.nseCount} • BSE: ${SCANNER_COVERAGE.bseCount} • Crypto: ${SCANNER_COVERAGE.cryptoCount}</p>
+            </div>`;
+            return;
+        }
+        if (!customList && !scannerFallbackTimer) {
+            scannerFallbackTimer = setTimeout(showScannerSeedFallback, 5000);
+        }
         container.innerHTML = `<div class="groww-card p-6 text-center space-y-2 bg-white">
             <i class="fa-solid fa-radar animate-spin text-2xl text-[#00d09c]"></i>
             <p class="text-xs font-bold text-slate-800">${customList ? "No matching catalogue assets found." : "Running Baseline NSE/BSE & Crypto Universe Scan..."}</p>
@@ -7022,6 +7098,7 @@ async function syncAutoTradeState() {
             india_enabled: automation.india_enabled ?? automation.indiaEnabled
         };
         serverAutoTradeStateLoaded = true;
+        if (!DYNAMIC_SCAN_CACHE.length) showScannerSeedFallback();
         renderAutoTradeUi();
         await pollBackendOpportunities();
         return true;

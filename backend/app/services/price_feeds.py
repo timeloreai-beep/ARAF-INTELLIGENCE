@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -14,6 +14,9 @@ import aiohttp
 from ..config import get_settings
 
 logger = logging.getLogger(__name__)
+
+FEED_STALE_AFTER_SECONDS = 15
+FEED_OFFLINE_AFTER_SECONDS = 60
 
 _BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -490,10 +493,32 @@ class PriceBus:
                 q.put_nowait(tick)
 
     def get_latest(self, symbol: str) -> Optional[PriceTick]:
-        return self._latest.get(symbol)
+        tick = self._latest.get(symbol)
+        if tick is None:
+            return None
+        quality = self._tick_quality(tick, datetime.now(timezone.utc))
+        return replace(tick, quality=quality) if quality != tick.quality else tick
 
     def get_all_latest(self) -> Dict[str, PriceTick]:
-        return dict(self._latest)
+        now = datetime.now(timezone.utc)
+        return {
+            symbol: replace(tick, quality=quality)
+            if (quality := self._tick_quality(tick, now)) != tick.quality
+            else tick
+            for symbol, tick in self._latest.items()
+        }
+
+    @staticmethod
+    def _tick_quality(tick: PriceTick, now: datetime) -> str:
+        timestamp = tick.timestamp
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        age = (now - timestamp).total_seconds()
+        if age > FEED_OFFLINE_AFTER_SECONDS:
+            return "OFFLINE"
+        if age > FEED_STALE_AFTER_SECONDS and tick.quality == "LIVE":
+            return "STALE"
+        return tick.quality
 
     def get_stats(self) -> dict:
         return dict(self._stats)
@@ -576,16 +601,10 @@ class PriceFeedManager:
         while self._running:
             try:
                 now = datetime.now(timezone.utc)
-                stale_threshold = 15.0  # seconds
-                offline_threshold = 60.0
-
-                for symbol, tick in self._bus._latest.items():
-                    age = (now - tick.timestamp).total_seconds()
-                    if age > offline_threshold and tick.quality != "OFFLINE":
-                        tick.quality = "OFFLINE"
-                        await self._bus.publish(tick)
-                    elif age > stale_threshold and tick.quality == "LIVE":
-                        tick.quality = "STALE"
+                for tick in tuple(self._bus._latest.values()):
+                    previous_quality = tick.quality
+                    tick.quality = self._bus._tick_quality(tick, now)
+                    if tick.quality != previous_quality:
                         await self._bus.publish(tick)
             except Exception as e:
                 logger.warning("Freshness monitor error: %s", e)

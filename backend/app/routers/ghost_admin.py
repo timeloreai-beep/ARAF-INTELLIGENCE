@@ -61,6 +61,7 @@ def _master_control_status(request: Request) -> tuple[dict[str, bool], dict]:
         key: bool(
             details.get(key)
             and details[key].get("status") == "ACTIVE"
+            and details[key].get("state") == "LIVE"
             and details[key].get("eligible") is True
         )
         for key in MASTER_STATUS_KEYS

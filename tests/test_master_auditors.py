@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -128,6 +129,73 @@ def test_master_scan_cycle_updates_all_six_admin_statuses(monkeypatch):
         and payload["master_status_details"][key]["state"] == "LIVE"
         for key in ("aahil", "auto_crypto", "manual_father")
     )
+
+
+def test_recent_master_status_is_retained_as_stale_after_scan_failure():
+    from backend.app import main
+
+    last_scan = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    keys = main.MASTER_STATUS_MARKETS["CRYPTO"]
+    app = SimpleNamespace(state=SimpleNamespace(
+        market_master_statuses={
+            key: {
+                "status": "ACTIVE",
+                "state": "LIVE",
+                "eligible": True,
+                "score": 92,
+                "symbol": "BTCUSDT",
+                "updated_at": last_scan,
+                "last_scan_at": last_scan,
+            }
+            for key in keys
+        }
+    ))
+
+    main._update_master_market_statuses(
+        app,
+        "CRYPTO",
+        status="DEGRADED",
+        state="FEED_LAG",
+        updated_at=datetime.now(timezone.utc).isoformat(),
+        detail="Transient timeout",
+    )
+
+    for key in keys:
+        detail = app.state.market_master_statuses[key]
+        assert detail["status"] == "ACTIVE"
+        assert detail["state"] == "STALE"
+        assert detail["eligible"] is True
+        assert detail["last_scan_at"] == last_scan
+    from backend.app.routers.ghost_admin import _master_control_status
+
+    enabled_statuses, _ = _master_control_status(SimpleNamespace(app=app))
+    assert all(enabled_statuses[key] is False for key in keys)
+
+
+def test_master_market_scans_are_serialized(monkeypatch):
+    from backend.app import main
+
+    active_scans = 0
+    max_active_scans = 0
+
+    async def scan_once(_app, _market):
+        nonlocal active_scans, max_active_scans
+        active_scans += 1
+        max_active_scans = max(max_active_scans, active_scans)
+        await asyncio.sleep(0.01)
+        active_scans -= 1
+
+    monkeypatch.setattr(main, "_scan_master_market_once", scan_once)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async def run():
+        await asyncio.gather(
+            main._scan_master_market(app, "CRYPTO"),
+            main._scan_master_market(app, "INDIA"),
+        )
+
+    asyncio.run(run())
+    assert max_active_scans == 1
 
 
 def test_india_master_scan_requests_full_universe_without_limit(monkeypatch):

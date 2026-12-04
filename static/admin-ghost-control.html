@@ -259,7 +259,11 @@
                             ? new Date(scanTimestamp).toLocaleTimeString('en-IN', { hour12: false })
                             : '';
                         const timeLabel = scanTime ? ` • ${scanTime}` : '';
-                        if (detail?.status === 'ACTIVE') {
+                        if (detail?.status === 'ACTIVE' && detail?.state === 'STALE') {
+                            const score = Number.isFinite(Number(detail.score)) ? ` • ${detail.score}%` : '';
+                            pill.className = 'pill unknown';
+                            pill.textContent = `CACHED • LAST LIVE${score}${timeLabel}`;
+                        } else if (detail?.status === 'ACTIVE' && detail?.state === 'LIVE') {
                             const eligible = detail.eligible === true;
                             pill.className = 'pill healthy';
                             const score = Number.isFinite(Number(detail.score)) ? ` • ${detail.score}%` : '';

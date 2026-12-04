@@ -43,7 +43,7 @@ from ..services.paper_lifecycle import (
 )
 from ..services.options import INDEX_SPOT_INSTRUMENTS, select_liquid_shoonya_option
 from ..services.scheduler import is_india_market_open, get_india_market_status
-from ..services.scanner import UniverseScanner
+from ..services.scanner import UNIVERSE_SCAN_TIMEOUT_SECONDS, UniverseScanner
 from ..services.runtime import run_cpu
 from ..services.risk_persistence import load_risk_state, persist_risk_state
 from ..services.risk import DEFAULT_USD_INR_RATE
@@ -109,6 +109,7 @@ def _select_india_stock_candidates(
 
 AUTOMATION_SETTINGS_TTL_SECONDS = 30 * 24 * 60 * 60
 AUTOMATION_SETTINGS_PERSIST_TIMEOUT_SECONDS = 2
+AUTOMATION_SCAN_CONCURRENCY = 4
 
 
 def _settings_cache_key(subject: str) -> str:
@@ -817,7 +818,20 @@ async def scan_for_opportunities(
                 "opportunities": [],
                 "blocked": {"SHOONYA_FEED_UNAVAILABLE": 1},
             }
-        universe = await scanner.scan_india_tradingview(None)
+        try:
+            universe = await asyncio.wait_for(
+                scanner.scan_india_tradingview(None),
+                timeout=UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Indian automation universe scan timed out")
+            return {
+                "success": True,
+                "evaluated": 0,
+                "opportunities": [],
+                "blocked": {"UNIVERSE_SCAN_TIMEOUT": 1},
+                "market": payload.market,
+            }
         scanned_count = len(universe)
         index_candidates = [
             {
@@ -836,12 +850,24 @@ async def scan_for_opportunities(
         exchange = None
     else:
         try:
-            universe = await scanner.scan_crypto(None)
+            universe = await asyncio.wait_for(
+                scanner.scan_crypto(None),
+                timeout=UNIVERSE_SCAN_TIMEOUT_SECONDS,
+            )
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Crypto market data sources are unavailable",
             ) from exc
+        except asyncio.TimeoutError:
+            logger.warning("Crypto automation universe scan timed out")
+            return {
+                "success": True,
+                "evaluated": 0,
+                "opportunities": [],
+                "blocked": {"UNIVERSE_SCAN_TIMEOUT": 1},
+                "market": payload.market,
+            }
         scanned_count = len(universe)
         candidates = sorted(
             (item for item in universe if item.get("eligible")),
@@ -905,7 +931,7 @@ async def scan_for_opportunities(
         for row in universe
         if row.get("symbol")
     ]
-    semaphore = asyncio.Semaphore(20)
+    semaphore = asyncio.Semaphore(AUTOMATION_SCAN_CONCURRENCY)
     blocked: dict[str, int] = {}
     reports = []
     alert_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=max(1, len(candidates)))
@@ -1171,6 +1197,31 @@ async def scan_for_opportunities(
                         ),
                     }
                 for status_key, (eligible, score, direction) in status_updates.items():
+                    if not fresh:
+                        previous = master_statuses.get(status_key, {})
+                        if (
+                            previous.get("status") == "ACTIVE"
+                            and previous.get("state") in {"LIVE", "STALE"}
+                        ):
+                            master_statuses[status_key] = {
+                                **previous,
+                                "state": "STALE",
+                                "detail": "Quote delayed; retaining last successful status",
+                                "updated_at": status_timestamp,
+                            }
+                        else:
+                            master_statuses[status_key] = {
+                                "eligible": False,
+                                "score": int(score),
+                                "direction": direction,
+                                "market": payload.market,
+                                "status": "DEGRADED",
+                                "state": "FEED_LAG",
+                                "symbol": item["symbol"],
+                                "updated_at": status_timestamp,
+                                "last_scan_at": status_timestamp,
+                            }
+                        continue
                     master_statuses[status_key] = {
                         "eligible": bool(eligible),
                         "score": int(score),
